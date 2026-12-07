@@ -222,19 +222,53 @@ impl App {
     }
 
     fn with_audio(config: AppConfig, audio: AudioEngine, analyzer: AudioAnalyzer) -> Self {
+        Self::with_audio_inner(config, audio, analyzer, true)
+    }
+
+    fn with_audio_inner(
+        config: AppConfig,
+        audio: AudioEngine,
+        analyzer: AudioAnalyzer,
+        spawn_workers: bool,
+    ) -> Self {
         let snapshot = audio.snapshot();
-        let (art_req_tx, art_res_rx) = spawn_art_worker();
-        let (lyrics_req_tx, lyrics_res_rx) = spawn_lyrics_worker();
-        let (stream_req_tx, stream_res_rx) = spawn_stream_worker();
-        let (catalog_tx, catalog_rx) = crate::core::ytm::worker::spawn();
         let resolve_gen = Arc::new(AtomicU64::new(0));
-        let (resolve_results, resolve_rx) = crossbeam_channel::bounded(32);
-        let resolve_tx = spawn_resolver_cancellable(
-            "ytm-resolve",
-            resolve_results.clone(),
-            Arc::clone(&resolve_gen),
-        );
-        let prefetch_tx = spawn_prefetch_pool(resolve_results, 2);
+        let (
+            (art_req_tx, art_res_rx),
+            (lyrics_req_tx, lyrics_res_rx),
+            (stream_req_tx, stream_res_rx),
+            (catalog_tx, catalog_rx),
+            resolve_tx,
+            prefetch_tx,
+            resolve_rx,
+        ) = if spawn_workers {
+            let (resolve_results, resolve_rx) = crossbeam_channel::bounded(32);
+            let resolve_tx = spawn_resolver_cancellable(
+                "ytm-resolve",
+                resolve_results.clone(),
+                Arc::clone(&resolve_gen),
+            );
+            let prefetch_tx = spawn_prefetch_pool(resolve_results, 2);
+            (
+                spawn_art_worker(),
+                spawn_lyrics_worker(),
+                spawn_stream_worker(),
+                crate::core::ytm::worker::spawn(),
+                resolve_tx,
+                prefetch_tx,
+                resolve_rx,
+            )
+        } else {
+            (
+                (crossbeam_channel::bounded(1).0, crossbeam_channel::never()),
+                (crossbeam_channel::bounded(1).0, crossbeam_channel::never()),
+                (crossbeam_channel::bounded(1).0, crossbeam_channel::never()),
+                (crossbeam_channel::bounded(1).0, crossbeam_channel::never()),
+                crossbeam_channel::bounded(1).0,
+                crossbeam_channel::bounded(1).0,
+                crossbeam_channel::never(),
+            )
+        };
         let pre_mute_volume = if config.volume > 0.0 {
             config.volume
         } else {
@@ -333,11 +367,8 @@ impl App {
         use ringbuf::traits::Split;
         let (audio, commands, events) = AudioEngine::for_test(config.volume);
         let (_, analysis) = ringbuf::HeapRb::new(16384).split();
-        let mut app = Self::with_audio(config, audio, AudioAnalyzer::new(analysis, 48_000));
+        let mut app = Self::with_audio_inner(config, audio, AudioAnalyzer::new(analysis, 48_000), false);
         app.test_config = ConfigTestTarget::InMemory;
-        app.catalog_tx = crossbeam_channel::bounded(1).0;
-        app.resolve_tx = crossbeam_channel::bounded(1).0;
-        app.prefetch_tx = crossbeam_channel::bounded(1).0;
         (app, commands, events)
     }
 

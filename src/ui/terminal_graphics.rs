@@ -1239,10 +1239,12 @@ mod tests {
             let data = encode(protocol, image, CoverMode::StaticGlow, [12; 3]).unwrap();
             let elapsed = start.elapsed();
             eprintln!("{protocol:?}: {elapsed:?}, {} bytes", data.len());
-            assert!(
-                elapsed < Duration::from_millis(167),
-                "{protocol:?}: {elapsed:?}"
-            );
+            let budget = if cfg!(debug_assertions) {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_millis(167)
+            };
+            assert!(elapsed < budget, "{protocol:?}: {elapsed:?}");
         }
     }
 }

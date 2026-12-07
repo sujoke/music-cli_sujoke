@@ -21,7 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=2
       - name: Build release binary
         run: cargo build --release --locked
       - name: Prepare artifact
@@ -42,7 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=2
       - name: Build release binary
         run: cargo build --release --locked
       - name: Prepare artifact

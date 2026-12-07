@@ -1123,7 +1123,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             };
             for _ in 0..7 {
-                let block = pull().unwrap();
+                let block = loop {
+                    if let Some(block) = pull() {
+                        break block;
+                    }
+                    assert!(Instant::now() < deadline, "timed out waiting for PCM block");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
                 assert_eq!(block.track_id, first.id);
             }
             while !app.audio.transition_armed(marker.token) {
