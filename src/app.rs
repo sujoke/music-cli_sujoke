@@ -1184,9 +1184,15 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
-        self.audio_devices = list_output_devices();
-        self.audio_devices.sort();
-        self.audio_devices.dedup();
+        #[cfg(test)]
+        let enumerate = matches!(self.test_config, ConfigTestTarget::Normal);
+        #[cfg(not(test))]
+        let enumerate = true;
+        if enumerate {
+            self.audio_devices = list_output_devices();
+            self.audio_devices.sort();
+            self.audio_devices.dedup();
+        }
         self.show_settings = true;
         self.hitboxes.invalidate();
     }
