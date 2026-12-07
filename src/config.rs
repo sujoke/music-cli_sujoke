@@ -35,8 +35,24 @@ pub struct AppConfig {
     pub favorite_stations: Vec<RadioStation>,
     #[serde(default)]
     pub ytm_save_session: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_gains_db: [i8; 5],
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default)]
+    pub crossfade_secs: u8,
+    #[serde(default = "default_true")]
+    pub discord_rpc: bool,
+    #[serde(default)]
+    pub discord_client_id: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Serialize for AppConfig {
@@ -78,6 +94,12 @@ impl Default for AppConfig {
             output_mode: OutputMode::Shared,
             favorite_stations: Vec::new(),
             ytm_save_session: false,
+            eq_enabled: false,
+            eq_gains_db: [0; 5],
+            normalize_volume: false,
+            crossfade_secs: 0,
+            discord_rpc: true,
+            discord_client_id: None,
             extra: BTreeMap::new(),
         }
     }
@@ -128,6 +150,14 @@ fn config_path() -> &'static Path {
 
 pub fn library_cache_path() -> PathBuf {
     app_data_dir().join("library_cache.json")
+}
+
+pub fn session_path() -> PathBuf {
+    app_data_dir().join("session.json")
+}
+
+pub fn audio_cache_dir() -> PathBuf {
+    app_data_dir().join("audio_cache")
 }
 
 pub fn load_config() -> AppConfig {
@@ -218,6 +248,12 @@ fn merge_config_changes(saved: &mut AppConfig, previous: &AppConfig, current: &A
         zen_hands,
         transition_particles,
         favorite_stations,
+        eq_enabled,
+        eq_gains_db,
+        normalize_volume,
+        crossfade_secs,
+        discord_rpc,
+        discord_client_id,
     );
     let current_output = (&current.audio_device, current.output_mode);
     let previous_output = (&previous.audio_device, previous.output_mode);

@@ -94,13 +94,27 @@ impl TrackDecoder {
             TrackSource::HttpVod {
                 url, ext, headers, ..
             } => {
-                let src = RangeMediaSource::open(url.clone(), headers.clone())
-                    .map_err(|e| e.to_string())?;
-                let sk = src.is_seekable();
-                if !ext.is_empty() {
-                    hint.with_extension(ext);
+                if let Some((cached_path, cached_ext)) =
+                    crate::core::stream::audio_cache::parse_cache_url(url)
+                {
+                    let file = File::open(&cached_path)
+                        .map_err(|_| crate::core::stream::http_source::EXPIRED_URL.to_string())?;
+                    let use_ext = if !ext.is_empty() {
+                        ext.as_str()
+                    } else {
+                        cached_ext.as_str()
+                    };
+                    hint.with_extension(use_ext);
+                    (Box::new(file), true, false, use_ext.to_ascii_uppercase())
+                } else {
+                    let src = RangeMediaSource::open_streaming(url.clone(), headers.clone())
+                        .map_err(|e| e.to_string())?;
+                    let sk = src.is_seekable();
+                    if !ext.is_empty() {
+                        hint.with_extension(ext);
+                    }
+                    (Box::new(src), sk, false, ext.to_ascii_uppercase())
                 }
-                (Box::new(src), sk, false, ext.to_ascii_uppercase())
             }
             TrackSource::LiveStream { url, .. } => {
                 let src = LiveIcySource::open(url.clone(), icy_title_tx)?;

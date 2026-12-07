@@ -1,5 +1,6 @@
 use crate::app::local::LocalView;
 use crate::app::ytm_account::CollectionAction;
+use crate::core::audio::eq::EqPreset;
 use crate::core::types::SourceTab;
 use crate::ui::settings::SettingsAction;
 use ratatui::layout::{Position, Rect};
@@ -19,6 +20,7 @@ pub enum HitAction {
     Forward10,
     Shuffle,
     Repeat,
+    Mute,
     Volume,
     CoverMode,
     GlyphMode,
@@ -44,6 +46,16 @@ pub enum HitAction {
     YtmMoodScroll(isize),
     Sort,
     TrackList,
+    QueueList,
+    OpenEq,
+    EqClose,
+    EqToggle,
+    EqReset,
+    EqNormalize,
+    EqPreset(EqPreset),
+    EqBand(usize),
+    LikeCurrent,
+    SleepTimer,
     SettingsViewport,
     Settings(SettingsAction),
 }

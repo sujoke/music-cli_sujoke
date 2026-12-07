@@ -45,13 +45,16 @@ impl ControlIcons {
         self.shuffle[usize::from(shuffle)]
     }
 
-    pub fn volume(&self, percent: u32) -> String {
-        let icon = match percent {
+    pub fn volume_icon(&self, percent: u32) -> &'static str {
+        match percent {
             0 => self.volume[0],
             1..=49 => self.volume[1],
             _ => self.volume[2],
-        };
-        format!("{icon} {percent}%")
+        }
+    }
+
+    pub fn volume(&self, percent: u32) -> String {
+        format!("{} {percent}%", self.volume_icon(percent))
     }
 
     pub fn aux_widths(&self) -> [u16; 3] {

@@ -40,6 +40,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     match app.view_mode {
         PlayerView::CoverLyrics => draw_cover_and_lyrics(frame, app, chunks[1]),
         PlayerView::SideLyrics => draw_side_lyrics(frame, app, chunks[1]),
+        PlayerView::SideQueue => draw_side_queue(frame, app, chunks[1]),
         PlayerView::CoverOnly => draw_centered_cover(frame, app, chunks[1]),
         PlayerView::Split => return,
     }
@@ -286,7 +287,11 @@ mod hands_tests {
 
         app.view_mode = PlayerView::CoverOnly;
         press(&mut app, 'h');
-        for view in [PlayerView::Split, PlayerView::SideLyrics] {
+        for view in [
+            PlayerView::Split,
+            PlayerView::SideLyrics,
+            PlayerView::SideQueue,
+        ] {
             app.view_mode = view;
             let on = draw(&mut terminal, &mut app);
             assert!(app.hitboxes.target(&HitAction::ToggleZenHands).is_none());
@@ -355,6 +360,84 @@ fn draw_side_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
         .split(cols[3]);
 
     draw_side_focused_lyrics(frame, app, right_rows[1]);
+}
+
+/// Side queue mode: cover on the left, interactive queue management on the right.
+fn draw_side_queue(frame: &mut Frame, app: &mut App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Percentage(44),
+            Constraint::Length(3),
+            Constraint::Min(24),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    cover_pane::draw(frame, app, cols[1]);
+
+    let vlines: Vec<Line> = (0..cols[2].height)
+        .map(|_| {
+            Line::from(Span::styled(
+                " │ ",
+                Style::default().fg(Color::Rgb(42, 46, 56)),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(vlines), cols[2]);
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(cols[3]);
+
+    let infinite = if app.queue.is_mix || app.queue.auto_extend || app.queue.continuation.is_some()
+    {
+        " · ∞"
+    } else {
+        ""
+    };
+    let title = format!("Очередь · {}{}", app.queue.len(), infinite);
+    let (hint, hint_style) = if app.ytm.is_extending_mix() {
+        ("⟳ подгрузка волны…", Style::default().fg(Color::Cyan))
+    } else {
+        (
+            "w +волна · del · shift+↑↓ · c",
+            Style::default().fg(Color::Rgb(115, 125, 145)),
+        )
+    };
+    let hint_w = cells(hint).min(right_rows[0].width / 2);
+    let header_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(8), Constraint::Length(hint_w)])
+        .split(right_rows[0]);
+    frame.render_widget(
+        Paragraph::new(fit_cells(&title, header_cols[0].width)).style(
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        header_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(fit_cells(hint, header_cols[1].width))
+            .style(hint_style)
+            .alignment(Alignment::Right),
+        header_cols[1],
+    );
+
+    let divider = "─".repeat(right_rows[1].width as usize);
+    frame.render_widget(
+        Paragraph::new(divider).style(Style::default().fg(Color::Rgb(42, 46, 56))),
+        right_rows[1],
+    );
+
+    crate::ui::list_pane::draw_queue_list_view(frame, app, right_rows[2], false);
 }
 
 fn accent_color(app: &App) -> Color {
@@ -596,9 +679,13 @@ fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         "||"
     };
-    let track_label = match app.current_track() {
-        Some(t) => format!("  {icon} {} — {}  ", t.artist, t.title),
-        None => format!("  {icon} ничего не играет  "),
+    let track_label = if let Some((artist, title)) = app.resolving_track_label() {
+        format!("  ⟳ {artist} — {title} (загрузка…)  ")
+    } else {
+        match app.current_track() {
+            Some(t) => format!("  {icon} {} — {}  ", t.artist, t.title),
+            None => format!("  {icon} ничего не играет  "),
+        }
     };
     let pos_ms = app.snapshot.position_ms;
     let dur_ms = app.snapshot.duration_ms.unwrap_or(0);

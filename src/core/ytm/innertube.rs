@@ -3,19 +3,63 @@ use super::data_api::{ApiError, decode};
 use super::model::{BrowseTarget, Continuation, Mutation, Occurrence, YtmPage, YtmShelfStatus};
 use serde_json::{Value, json};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
+const CALL_RETRY_DELAYS_MS: [u64; 3] = [150, 350, 700];
+
+#[derive(Debug, Default)]
+pub struct RotatingResolver {
+    inner: DefaultResolver,
+    cursor: AtomicUsize,
+}
+
+impl Resolver for RotatingResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut addrs = self.inner.resolve(uri, config, timeout)?;
+        let len = addrs.len();
+        if len > 1 {
+            let shift = self.cursor.fetch_add(1, Ordering::Relaxed) % len;
+            addrs.rotate_left(shift);
+        }
+        Ok(addrs)
+    }
+}
+
+pub fn build_agent(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        RotatingResolver::default(),
+    )
+}
+
+pub fn is_retryable_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::StatusCode(code) => *code == 429 || (500..=599).contains(code),
+        _ => true,
+    }
+}
 
 pub fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(10)))
-        .max_redirects(0)
-        .user_agent("Mozilla/5.0")
-        .build()
-        .new_agent()
+    build_agent(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(15)))
+            .timeout_global(Some(Duration::from_secs(20)))
+            .max_redirects(0)
+            .user_agent("Mozilla/5.0")
+            .build(),
+    )
 }
 
 pub struct MusicApi<'a> {
@@ -107,7 +151,7 @@ impl<'a> MusicApi<'a> {
             payload = json!({});
         }
         let root = self
-            .call(endpoint, payload, token)
+            .call(endpoint, payload, token, true)
             .map_err(ApiError::status)?;
         let mut page = super::parse::page(endpoint, &root)?;
         if *target == BrowseTarget::Library {
@@ -118,42 +162,76 @@ impl<'a> MusicApi<'a> {
         Ok(page)
     }
 
+    fn sleep_cancellable(&self, total_ms: u64) -> bool {
+        sleep_until_cancelled(total_ms, || self.cancelled.load(Ordering::Acquire))
+    }
+
     fn call(
         &self,
         endpoint: &str,
         mut payload: Value,
         token: Option<&Continuation>,
+        retry_transport: bool,
     ) -> Result<Value, ApiError> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(ApiError::Cancelled);
-        }
         let version = "1.20261125.01.00";
         payload["context"] = json!({"client": {"clientName": "WEB_REMIX",
             "clientVersion": version, "hl": "en"}});
         let path = format!("/youtubei/v1/{endpoint}");
         let url = format!("{}{path}?prettyPrint=false", self.base);
-        let mut request = self
-            .agent
-            .post(&url)
-            .header("Origin", ORIGIN)
-            .header("X-YouTube-Client-Name", "67")
-            .header("X-YouTube-Client-Version", version);
-        if let Some(cookies) = self.cookies {
-            let (cookie, authorization, auth_user) = cookies
-                .headers(&path, unix_time())
-                .ok_or(ApiError::Denied)?;
-            request = request
-                .header("Cookie", cookie)
-                .header("Authorization", authorization)
-                .header("X-Goog-AuthUser", auth_user)
-                .header("X-Origin", ORIGIN);
+        let max_attempts = if retry_transport {
+            CALL_RETRY_DELAYS_MS.len() + 1
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(ApiError::Cancelled);
+            }
+            let mut request = self
+                .agent
+                .post(&url)
+                .header("Origin", ORIGIN)
+                .header("X-YouTube-Client-Name", "67")
+                .header("X-YouTube-Client-Version", version);
+            if attempt > 0 {
+                request = request.header("Connection", "close");
+            }
+            if let Some(cookies) = self.cookies {
+                let (cookie, authorization, auth_user) = cookies
+                    .headers(&path, unix_time())
+                    .ok_or(ApiError::Denied)?;
+                request = request
+                    .header("Cookie", cookie)
+                    .header("Authorization", authorization)
+                    .header("X-Goog-AuthUser", auth_user)
+                    .header("X-Origin", ORIGIN);
+            }
+            if let Some(token) = token {
+                request = request
+                    .query("continuation", &token.0)
+                    .query("ctoken", &token.0);
+            }
+            let raw = request.send_json(&payload);
+            if retry_transport
+                && matches!(&raw, Err(err) if is_retryable_error(err))
+                && attempt + 1 < max_attempts
+            {
+                if !self.sleep_cancellable(CALL_RETRY_DELAYS_MS[attempt]) {
+                    return Err(ApiError::Cancelled);
+                }
+                continue;
+            }
+            match decode(raw) {
+                Ok(value) => return Ok(value),
+                Err(ApiError::Uncertain) if retry_transport && attempt + 1 < max_attempts => {
+                    if !self.sleep_cancellable(CALL_RETRY_DELAYS_MS[attempt]) {
+                        return Err(ApiError::Cancelled);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
-        if let Some(token) = token {
-            request = request
-                .query("continuation", &token.0)
-                .query("ctoken", &token.0);
-        }
-        decode(request.send_json(payload))
+        Err(ApiError::Uncertain)
     }
 
     pub fn account(&self) -> Result<String, ApiError> {
@@ -175,7 +253,7 @@ impl<'a> MusicApi<'a> {
         if self.cookies.is_none() {
             return Err(ApiError::Denied);
         }
-        let root = self.call("account/account_menu", json!({}), None)?;
+        let root = self.call("account/account_menu", json!({}), None, true)?;
         find(&root).ok_or(ApiError::Denied)
     }
 
@@ -219,7 +297,7 @@ impl<'a> MusicApi<'a> {
             ),
             _ => return Err(ApiError::Denied),
         };
-        let response = self.call(endpoint, payload, None)?;
+        let response = self.call(endpoint, payload, None, false)?;
         if response.get("error").is_some() || response["status"] == "STATUS_FAILED" {
             return Err(ApiError::Denied);
         }
@@ -237,15 +315,67 @@ impl<'a> MusicApi<'a> {
     }
 }
 
-const PLAYER_VERSION: &str = "1.65.10";
-pub const PLAYER_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const PLAYER_RETRY_DELAYS_MS: [u64; 2] = [50, 200];
+
+fn sleep_until_cancelled(total_ms: u64, cancelled: impl Fn() -> bool) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if cancelled() {
+            return false;
+        }
+        let step = remaining.min(25);
+        std::thread::sleep(Duration::from_millis(step));
+        remaining -= step;
+    }
+    !cancelled()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerClient {
+    pub client_name: &'static str,
+    pub client_id: &'static str,
+    pub client_version: &'static str,
+    pub device_make: &'static str,
+    pub device_model: &'static str,
+    pub os_name: &'static str,
+    pub os_version: &'static str,
+    pub user_agent: &'static str,
+    pub max_attempts: usize,
+}
+
+pub const PLAYER_CLIENTS: &[PlayerClient] = &[
+    PlayerClient {
+        client_name: "IOS_PRODUCER",
+        client_id: "92",
+        client_version: "0.147.945",
+        device_make: "Apple",
+        device_model: "iPhone16,2",
+        os_name: "iPhone",
+        os_version: "18.3.2.22D82",
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        max_attempts: 3,
+    },
+    PlayerClient {
+        client_name: "VISIONOS",
+        client_id: "101",
+        client_version: "1.02",
+        device_make: "Apple",
+        device_model: "RealityDevice17,1",
+        os_name: "visionOS",
+        os_version: "26.5.23O471",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        max_attempts: 2,
+    },
+];
 
 pub fn player_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .user_agent(PLAYER_USER_AGENT)
-        .build()
-        .new_agent()
+    build_agent(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(4)))
+            .timeout_recv_response(Some(Duration::from_secs(6)))
+            .timeout_global(Some(Duration::from_secs(8)))
+            .build(),
+    )
 }
 
 pub struct DirectAudio<'a> {
@@ -254,19 +384,97 @@ pub struct DirectAudio<'a> {
     pub duration_ms: u64,
 }
 
-pub fn fetch_player(agent: &ureq::Agent, video_id: &str) -> Option<Value> {
-    let payload = json!({"videoId": video_id, "context": {"client": {
-        "clientName": "ANDROID_VR", "clientVersion": PLAYER_VERSION,
-        "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32,
-        "osName": "Android", "osVersion": "12L", "hl": "en"
-    }}});
-    let mut response = agent
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-        .header("X-YouTube-Client-Name", "28")
-        .header("X-YouTube-Client-Version", PLAYER_VERSION)
-        .send_json(payload)
-        .ok()?;
-    serde_json::from_reader(response.body_mut().as_reader().take(MAX_RESPONSE)).ok()
+pub fn fetch_player_client(
+    agent: &ureq::Agent,
+    video_id: &str,
+    client: &PlayerClient,
+    cancelled: impl Fn() -> bool,
+) -> Option<Value> {
+    fetch_player_at(
+        agent,
+        "https://www.youtube.com",
+        video_id,
+        client,
+        cancelled,
+    )
+}
+
+fn fetch_player_at(
+    agent: &ureq::Agent,
+    base: &str,
+    video_id: &str,
+    client: &PlayerClient,
+    cancelled: impl Fn() -> bool,
+) -> Option<Value> {
+    let payload = json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "context": {
+            "client": {
+                "clientName": client.client_name,
+                "clientVersion": client.client_version,
+                "deviceMake": client.device_make,
+                "deviceModel": client.device_model,
+                "userAgent": client.user_agent,
+                "osName": client.os_name,
+                "osVersion": client.os_version,
+                "hl": "en"
+            }
+        }
+    });
+    let endpoint = format!("{base}/youtubei/v1/player?prettyPrint=false");
+    let max_attempts = client.max_attempts.max(1);
+    for attempt in 0..max_attempts {
+        if cancelled() {
+            return None;
+        }
+        let mut req = agent
+            .post(&endpoint)
+            .header("User-Agent", client.user_agent)
+            .header("X-YouTube-Client-Name", client.client_id)
+            .header("X-YouTube-Client-Version", client.client_version);
+        if attempt > 0 {
+            req = req.header("Connection", "close");
+        }
+        match req.send_json(&payload) {
+            Ok(mut response) => {
+                if let Ok(value) =
+                    serde_json::from_reader(response.body_mut().as_reader().take(MAX_RESPONSE))
+                {
+                    return Some(value);
+                }
+                return None;
+            }
+            Err(err) if is_retryable_error(&err) && attempt + 1 < max_attempts => {
+                let delay = PLAYER_RETRY_DELAYS_MS
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(200);
+                if !sleep_until_cancelled(delay, &cancelled) {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub fn playability_needs_auth(root: &Value) -> bool {
+    if root
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        != Some("LOGIN_REQUIRED")
+    {
+        return false;
+    }
+    let reason = root
+        .pointer("/playabilityStatus/reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    reason.contains("age") || reason.contains("private") || reason.contains("members")
 }
 
 pub fn direct_audio(root: &Value) -> Option<DirectAudio<'_>> {
@@ -303,7 +511,11 @@ pub fn direct_audio(root: &Value) -> Option<DirectAudio<'_>> {
             positive(&format["contentLength"])?;
             let duration_ms = positive(&format["approxDurationMs"])?;
             let bitrate = positive(&format["bitrate"])?;
+            let is_default_track = format
+                .get("audioTrack")
+                .is_none_or(|track| track["audioIsDefault"].as_bool().unwrap_or(false));
             Some((
+                is_default_track,
                 bitrate,
                 ext == "webm",
                 DirectAudio {
@@ -313,8 +525,8 @@ pub fn direct_audio(root: &Value) -> Option<DirectAudio<'_>> {
                 },
             ))
         })
-        .max_by_key(|(bitrate, webm, _)| (*bitrate, *webm))
-        .map(|(_, _, audio)| audio)
+        .max_by_key(|(is_default, bitrate, webm, _)| (*is_default, *bitrate, *webm))
+        .map(|(_, _, _, audio)| audio)
 }
 
 #[cfg(test)]
@@ -527,5 +739,108 @@ mod tests {
         assert_eq!(direct_audio(&root).unwrap().ext, "m4a");
         root["playabilityStatus"]["status"] = json!("LOGIN_REQUIRED");
         assert!(direct_audio(&root).is_none());
+    }
+
+    #[test]
+    fn player_prefers_default_audio_track_over_higher_bitrate_dub() {
+        let root = json!({
+            "playabilityStatus": {"status": "OK"},
+            "streamingData": {"adaptiveFormats": [
+                {
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 256_000,
+                    "url": "https://example.com/dub",
+                    "contentLength": "4321000",
+                    "approxDurationMs": "123456",
+                    "audioTrack": {"audioIsDefault": false, "displayName": "Spanish (auto-dubbed)"}
+                },
+                {
+                    "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                    "bitrate": 128_000,
+                    "url": "https://example.com/original",
+                    "contentLength": "3210000",
+                    "approxDurationMs": "123456",
+                    "audioTrack": {"audioIsDefault": true, "displayName": "English (original)"}
+                }
+            ]}
+        });
+        let selected = direct_audio(&root).unwrap();
+        assert_eq!(selected.url, "https://example.com/original");
+        assert_eq!(selected.ext, "m4a");
+    }
+
+    #[test]
+    fn fetch_player_at_sends_client_headers_retries_and_honors_cancellation() {
+        use crate::core::ytm::test_http::server;
+
+        let client = &PLAYER_CLIENTS[0];
+        let (base, worker) = server(2, |index, request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(
+                request.target,
+                "/youtubei/v1/player?prettyPrint=false"
+            );
+            assert_eq!(request.header("User-Agent"), Some(client.user_agent));
+            assert_eq!(
+                request.header("X-YouTube-Client-Name"),
+                Some(client.client_id)
+            );
+            assert_eq!(
+                request.header("X-YouTube-Client-Version"),
+                Some(client.client_version)
+            );
+            let body = request.json();
+            assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+            assert_eq!(body["contentCheckOk"], true);
+            assert_eq!(body["racyCheckOk"], true);
+            assert_eq!(body["context"]["client"]["clientName"], client.client_name);
+            if index == 0 {
+                assert!(request.header("Connection").is_none());
+                (500, json!({"error": "transient"}))
+            } else {
+                assert_eq!(request.header("Connection"), Some("close"));
+                (200, json!({"playabilityStatus": {"status": "OK"}}))
+            }
+        });
+        let p_agent = player_agent();
+        let value = fetch_player_at(&p_agent, &base, "dQw4w9WgXcQ", client, || false).unwrap();
+        assert_eq!(value["playabilityStatus"]["status"], "OK");
+        worker.join().unwrap();
+
+        // Cancellation skips network I/O completely.
+        let (unused_base, unused_worker) = server(0, |_, _| unreachable!());
+        assert!(fetch_player_at(&p_agent, &unused_base, "dQw4w9WgXcQ", client, || true).is_none());
+        unused_worker.join().unwrap();
+    }
+
+    #[test]
+    fn playability_needs_auth_distinguishes_age_restriction_from_bot_check() {
+        assert!(!playability_needs_auth(&json!({
+            "playabilityStatus": {"status": "OK"}
+        })));
+        assert!(!playability_needs_auth(&json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you're not a bot"
+            }
+        })));
+        assert!(playability_needs_auth(&json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "This video may be inappropriate for some users. Sign in to confirm your age."
+            }
+        })));
+        assert!(playability_needs_auth(&json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "This is a private video."
+            }
+        })));
+        assert!(playability_needs_auth(&json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Join this channel to get access to members-only content."
+            }
+        })));
     }
 }

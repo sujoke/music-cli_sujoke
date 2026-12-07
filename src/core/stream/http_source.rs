@@ -1,12 +1,201 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
-const PAGE_SIZE: usize = 256 * 1024;
-const MAX_CACHED_PAGES: usize = 96;
+const PAGE_SIZE: usize = 64 * 1024;
+const MAX_CACHED_PAGES: usize = 384;
+const MAX_PREWARMED: usize = 12;
+const RETRY_DELAYS_MS: [u64; 4] = [30, 200, 500, 1000];
 pub const EXPIRED_URL: &str = "Срок действия ссылки на аудио истёк";
+
+static PREWARMED_FIRST_PAGE: LazyLock<Mutex<VecDeque<(String, u64, Vec<u8>)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+pub fn clear_prewarm_cache() {
+    if let Ok(mut guard) = PREWARMED_FIRST_PAGE.lock() {
+        guard.clear();
+    }
+}
+
+fn take_prewarmed_page(url: &str) -> Option<(u64, Vec<u8>)> {
+    let guard = PREWARMED_FIRST_PAGE.lock().ok()?;
+    guard
+        .iter()
+        .find(|(cached_url, _, _)| cached_url == url)
+        .map(|(_, total, data)| (*total, data.clone()))
+}
+
+fn store_prewarmed_page(url: String, total: u64, data: Vec<u8>) {
+    let Ok(mut guard) = PREWARMED_FIRST_PAGE.lock() else {
+        return;
+    };
+    guard.retain(|(cached_url, _, _)| cached_url != &url);
+    if guard.len() >= MAX_PREWARMED {
+        guard.pop_front();
+    }
+    guard.push_back((url, total, data));
+}
+
+pub fn prewarm_url(url: &str, headers: &[(String, String)]) {
+    if url.starts_with("cache://") || take_prewarmed_page(url).is_some() {
+        return;
+    }
+    let agent = http_agent();
+    let end = PAGE_SIZE as u64 - 1;
+    let max_attempts = RETRY_DELAYS_MS.len() + 1;
+    for attempt in 0..max_attempts {
+        let res = (|| -> io::Result<(u64, Vec<u8>)> {
+            let mut response = send_range_request(&agent, url, headers, 0, end, attempt > 0)?;
+            read_range(&mut response, 0, end, None)
+        })();
+        match res {
+            Ok((total, data)) => {
+                store_prewarmed_page(url.to_owned(), total, data);
+                return;
+            }
+            Err(err) if is_retryable_io(&err) && attempt + 1 < max_attempts => {
+                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn http_agent() -> ureq::Agent {
+    crate::core::ytm::innertube::build_agent(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(8)))
+            .timeout_recv_response(Some(Duration::from_secs(12)))
+            .timeout_recv_body(Some(Duration::from_secs(20)))
+            .build(),
+    )
+}
+
+fn send_range_request(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    start: u64,
+    end: u64,
+    force_close: bool,
+) -> io::Result<ureq::http::Response<ureq::Body>> {
+    let mut req = agent
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .header("Range", &format!("bytes={start}-{end}"));
+    if force_close {
+        req = req.header("Connection", "close");
+    }
+    for (key, value) in headers {
+        if !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range") {
+            req = req.header(key.as_str(), value.as_str());
+        }
+    }
+    req.call().map_err(|error| match error {
+        ureq::Error::StatusCode(403 | 410) => {
+            io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
+        }
+        ureq::Error::StatusCode(code) if code != 429 && (400..=499).contains(&code) => {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Ошибка HTTP-потока: {code}"),
+            )
+        }
+        _ => io::Error::other(format!("Ошибка HTTP-потока: {error}")),
+    })
+}
+
+fn fetch_range_page(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    index: u64,
+    total_len: u64,
+    stop: Option<&AtomicBool>,
+) -> io::Result<Vec<u8>> {
+    let start = index * PAGE_SIZE as u64;
+    let end = start.saturating_add(PAGE_SIZE as u64 - 1);
+    let clamped_end = end.min(total_len.saturating_sub(1));
+    let max_attempts = RETRY_DELAYS_MS.len() + 1;
+    let mut last_err = None;
+    for attempt in 0..max_attempts {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Отменено"));
+        }
+        let res = (|| -> io::Result<Vec<u8>> {
+            let mut response = send_range_request(agent, url, headers, start, clamped_end, attempt > 0)?;
+            let (_, data) = read_range(&mut response, start, end, Some(total_len))?;
+            Ok(data)
+        })();
+        match res {
+            Ok(data) => return Ok(data),
+            Err(err) if is_retryable_io(&err) && attempt + 1 < max_attempts => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+fn is_retryable_io(err: &io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+    )
+}
+
+struct Readahead {
+    req_tx: crossbeam_channel::Sender<u64>,
+    res_rx: crossbeam_channel::Receiver<(u64, Option<Vec<u8>>)>,
+    inflight: HashSet<u64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Readahead {
+    fn spawn(url: String, headers: Vec<(String, String)>, total_len: u64) -> Self {
+        let (req_tx, req_rx) = crossbeam_channel::bounded::<u64>(16);
+        let (res_tx, res_rx) = crossbeam_channel::bounded::<(u64, Option<Vec<u8>>)>(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let _ = thread::Builder::new()
+            .name("http-readahead".into())
+            .spawn(move || {
+                let agent = http_agent();
+                while let Ok(page_idx) = req_rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let data = fetch_range_page(
+                        &agent,
+                        &url,
+                        &headers,
+                        page_idx,
+                        total_len,
+                        Some(worker_stop.as_ref()),
+                    )
+                    .ok();
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if res_tx.send((page_idx, data)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            req_tx,
+            res_rx,
+            inflight: HashSet::new(),
+            stop,
+        }
+    }
+}
 
 pub struct RangeMediaSource {
     agent: ureq::Agent,
@@ -17,16 +206,34 @@ pub struct RangeMediaSource {
     pos: u64,
     cache: HashMap<u64, Vec<u8>>,
     lru: VecDeque<u64>,
+    readahead: Option<Readahead>,
+    saved_to_disk: bool,
+}
+
+impl Drop for RangeMediaSource {
+    fn drop(&mut self) {
+        if let Some(ra) = &self.readahead {
+            ra.stop.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl RangeMediaSource {
+    #[cfg(test)]
     pub fn open(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_recv_body(Some(Duration::from_secs(20)))
-            .build()
-            .new_agent();
+        Self::open_inner(url, headers, false)
+    }
+
+    pub fn open_streaming(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
+        Self::open_inner(url, headers, true)
+    }
+
+    fn open_inner(
+        url: String,
+        headers: Vec<(String, String)>,
+        enable_readahead: bool,
+    ) -> io::Result<Self> {
+        let agent = http_agent();
         let mut source = Self {
             agent,
             url,
@@ -36,44 +243,87 @@ impl RangeMediaSource {
             pos: 0,
             cache: HashMap::new(),
             lru: VecDeque::new(),
+            readahead: None,
+            saved_to_disk: false,
         };
-        let end = PAGE_SIZE as u64 - 1;
-        let mut response = source.request(0, end)?;
-        if response.status().as_u16() == 200 {
-            source.total_len = response
-                .headers()
-                .get("content-length")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok());
-            source.sequential = Some(Mutex::new(response.into_body().into_reader()));
-        } else {
-            let (total, data) = read_range(&mut response, 0, end, None)?;
+        if let Some((total, data)) = take_prewarmed_page(&source.url) {
             source.total_len = Some(total);
             source.insert_page(0, data);
+        } else {
+            let end = PAGE_SIZE as u64 - 1;
+            let max_attempts = RETRY_DELAYS_MS.len() + 1;
+            let mut opened = false;
+            for attempt in 0..max_attempts {
+                let result = (|| -> io::Result<()> {
+                    let mut response = source.request(0, end, attempt > 0)?;
+                    if response.status().as_u16() == 200 {
+                        source.total_len = response
+                            .headers()
+                            .get("content-length")
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.parse().ok());
+                        source.sequential = Some(Mutex::new(response.into_body().into_reader()));
+                    } else {
+                        let (total, data) = read_range(&mut response, 0, end, None)?;
+                        source.total_len = Some(total);
+                        source.insert_page(0, data);
+                    }
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        opened = true;
+                        break;
+                    }
+                    Err(err) if is_retryable_io(&err) && attempt + 1 < max_attempts => {
+                        thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            if !opened {
+                unreachable!();
+            }
+        }
+        if enable_readahead
+            && source.is_seekable()
+            && let Some(total) = source.total_len
+            && total > PAGE_SIZE as u64
+        {
+            source.readahead = Some(Readahead::spawn(
+                source.url.clone(),
+                source.headers.clone(),
+                total,
+            ));
+            source.schedule_readahead(0);
         }
         Ok(source)
     }
 
-    fn request(&self, start: u64, end: u64) -> io::Result<ureq::http::Response<ureq::Body>> {
-        let mut req = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", &format!("bytes={start}-{end}"));
-        for (key, value) in &self.headers {
-            if !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range") {
-                req = req.header(key.as_str(), value.as_str());
-            }
-        }
-        req.call().map_err(|error| match error {
-            ureq::Error::StatusCode(403 | 410) => {
-                io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
-            }
-            _ => io::Error::other(format!("Ошибка HTTP-потока: {error}")),
-        })
+    fn request(
+        &self,
+        start: u64,
+        end: u64,
+        force_close: bool,
+    ) -> io::Result<ureq::http::Response<ureq::Body>> {
+        send_range_request(
+            &self.agent,
+            &self.url,
+            &self.headers,
+            start,
+            end,
+            force_close,
+        )
     }
 
     fn insert_page(&mut self, index: u64, data: Vec<u8>) {
+        if self.cache.contains_key(&index) {
+            if let Some(position) = self.lru.iter().position(|&page| page == index) {
+                self.lru.remove(position);
+            }
+            self.lru.push_back(index);
+            return;
+        }
         if self.lru.len() == MAX_CACHED_PAGES
             && let Some(old) = self.lru.pop_front()
         {
@@ -81,22 +331,127 @@ impl RangeMediaSource {
         }
         self.cache.insert(index, data);
         self.lru.push_back(index);
+        self.maybe_persist_to_disk_cache();
+    }
+
+    fn maybe_persist_to_disk_cache(&mut self) {
+        use crate::core::stream::audio_cache;
+        if self.saved_to_disk || self.sequential.is_some() {
+            return;
+        }
+        let Some(total) = self.total_len else {
+            return;
+        };
+        if total == 0 || total > audio_cache::MAX_TRACK_BYTES {
+            return;
+        }
+        let num_pages = total.div_ceil(PAGE_SIZE as u64);
+        if self.cache.len() as u64 != num_pages {
+            return;
+        }
+        self.saved_to_disk = true;
+        let Some((video_id, ext)) = audio_cache::lookup_registered_url(&self.url) else {
+            return;
+        };
+        let mut full = Vec::with_capacity(total as usize);
+        for page_idx in 0..num_pages {
+            let Some(chunk) = self.cache.get(&page_idx) else {
+                return;
+            };
+            full.extend_from_slice(chunk);
+        }
+        full.truncate(total as usize);
+        audio_cache::store_async(video_id, ext, full);
+    }
+
+    fn drain_readahead(&mut self) {
+        let mut ready = Vec::new();
+        if let Some(ra) = &mut self.readahead {
+            while let Ok((pg, data)) = ra.res_rx.try_recv() {
+                ra.inflight.remove(&pg);
+                if let Some(bytes) = data {
+                    ready.push((pg, bytes));
+                }
+            }
+        }
+        for (pg, bytes) in ready {
+            self.insert_page(pg, bytes);
+        }
+    }
+
+    fn schedule_readahead(&mut self, current_index: u64) {
+        let Some(total_len) = self.total_len else {
+            return;
+        };
+        let num_pages = total_len.div_ceil(PAGE_SIZE as u64);
+        let Some(ra) = &mut self.readahead else {
+            return;
+        };
+        for offset in 1..=2_u64 {
+            let next_idx = current_index + offset;
+            if next_idx >= num_pages
+                || self.cache.contains_key(&next_idx)
+                || ra.inflight.contains(&next_idx)
+            {
+                continue;
+            }
+            if ra.req_tx.try_send(next_idx).is_ok() {
+                ra.inflight.insert(next_idx);
+            }
+        }
     }
 
     fn fetch_page(&mut self, index: u64) -> io::Result<&[u8]> {
+        self.drain_readahead();
         if self.lru.back() == Some(&index) {
+            self.schedule_readahead(index);
             return Ok(&self.cache[&index]);
         }
         if let Some(position) = self.lru.iter().position(|&page| page == index) {
             self.lru.remove(position);
             self.lru.push_back(index);
-        } else {
-            let start = index * PAGE_SIZE as u64;
-            let end = start.saturating_add(PAGE_SIZE as u64 - 1);
-            let mut response = self.request(start, end.min(self.total_len.unwrap() - 1))?;
-            let (_, data) = read_range(&mut response, start, end, self.total_len)?;
-            self.insert_page(index, data);
+            self.schedule_readahead(index);
+            return Ok(&self.cache[&index]);
         }
+        if self
+            .readahead
+            .as_ref()
+            .is_some_and(|ra| ra.inflight.contains(&index))
+        {
+            let mut waited_ready = Vec::new();
+            let mut found = false;
+            if let Some(ra) = &mut self.readahead {
+                while ra.inflight.contains(&index) {
+                    match ra.res_rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok((pg, data)) => {
+                            ra.inflight.remove(&pg);
+                            let is_target = pg == index;
+                            if let Some(bytes) = data {
+                                waited_ready.push((pg, bytes));
+                                if is_target {
+                                    found = true;
+                                }
+                            }
+                            if is_target {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            for (pg, bytes) in waited_ready {
+                self.insert_page(pg, bytes);
+            }
+            if found && self.cache.contains_key(&index) {
+                self.schedule_readahead(index);
+                return Ok(&self.cache[&index]);
+            }
+        }
+        let total_len = self.total_len.unwrap();
+        let data = fetch_range_page(&self.agent, &self.url, &self.headers, index, total_len, None)?;
+        self.insert_page(index, data);
+        self.schedule_readahead(index);
         Ok(&self.cache[&index])
     }
 }
@@ -473,5 +828,44 @@ pub(crate) mod tests {
             "{error}"
         );
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn retries_transient_tcp_drops_on_open_and_fetch_page() {
+        use std::sync::atomic::AtomicUsize;
+
+        let data = [vec![11; PAGE_SIZE], vec![22; PAGE_SIZE], vec![33; 15]].concat();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let server = Server::start(move |request| {
+            let attempt = attempts_ref.fetch_add(1, Ordering::Relaxed);
+            if attempt == 0 || attempt == 2 {
+                // Drop connection immediately without HTTP response to simulate TCP RST / EOF.
+                Vec::new()
+            } else {
+                ranged_response(&data, request)
+            }
+        });
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
+        source.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
+        let mut bytes = [0; 4];
+        source.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, [22, 22, 22, 22]);
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn prewarm_url_serves_open_without_extra_network_request() {
+        let data = [vec![42; PAGE_SIZE], vec![99; 1024]].concat();
+        let server = Server::start(move |request| ranged_response(&data, request));
+        prewarm_url(&server.url, &[]);
+        assert_eq!(server.requests().len(), 1);
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
+        assert_eq!(server.requests().len(), 1);
+        let mut head = [0u8; 4];
+        source.read_exact(&mut head).unwrap();
+        assert_eq!(head, [42, 42, 42, 42]);
+        assert_eq!(server.requests().len(), 1);
+        clear_prewarm_cache();
     }
 }

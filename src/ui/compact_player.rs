@@ -3,10 +3,11 @@ use crate::core::types::{CoverMode, GlyphPalette, TransportState, format_time_ms
 use crate::ui::art_widget::AsciiFrameWidget;
 use crate::ui::cover_pane::request_cover;
 use crate::ui::hitboxes::HitAction;
-use crate::ui::icons::fit_cells;
+use crate::ui::icons::{ControlIcons, fit_cells};
+use crate::ui::player_pane::render_volume_slider;
 use crate::ui::terminal_graphics::Surface;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -24,7 +25,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Constraint::Length(5),
         Constraint::Length(5),
         Constraint::Length(5),
-        Constraint::Length(10),
+        Constraint::Length(17),
+        Constraint::Length(5),
         Constraint::Length(11),
     ])
     .split(rows[1]);
@@ -71,10 +73,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             cols[0],
         );
     }
-    let label = app.current_track().map_or_else(
-        || "Нет активного трека".to_owned(),
-        |track| format!("{} · {}", track.title, track.artist),
-    );
+    let label = if let Some((artist, title)) = app.resolving_track_label() {
+        format!("⟳ {title} · {artist} (загрузка…)")
+    } else {
+        app.current_track().map_or_else(
+            || "Нет активного трека".to_owned(),
+            |track| format!("{} · {}", track.title, track.artist),
+        )
+    };
     frame.render_widget(
         Paragraph::new(fit_cells(&label, cols[1].width))
             .style(Style::new().add_modifier(Modifier::BOLD)),
@@ -89,16 +95,51 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         (cols[2], " |‹ ", HitAction::Previous),
         (cols[3], play, HitAction::PlayPause),
         (cols[4], " ›| ", HitAction::Next),
-        (
-            cols[5],
-            &format!(" ♪ {:>3}%", (app.config.volume * 100.0).round()),
-            HitAction::Volume,
-        ),
-        (cols[6], " Плеер ↗ ", HitAction::PlayerView),
+        (cols[7], " Плеер ↗ ", HitAction::PlayerView),
     ] {
         frame.render_widget(Paragraph::new(label).style(muted), rect);
         app.hitboxes.add(rect, action);
     }
+    let eq_style = if app.config.eq_enabled {
+        let (accent, _) = app.cover.accent_rgb();
+        Style::new()
+            .fg(Color::Rgb(
+                accent.r.max(135),
+                accent.g.max(135),
+                accent.b.max(135),
+            ))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        muted
+    };
+    frame.render_widget(Paragraph::new(" EQ ").style(eq_style), cols[6]);
+    app.hitboxes.add(cols[6], HitAction::OpenEq);
+
+    let icons = ControlIcons::for_set(app.config.icon_set);
+    let vol_pct = (app.config.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let [vol_mute, vol_bar, vol_label] = Layout::horizontal([
+        Constraint::Length(4),
+        Constraint::Length(8),
+        Constraint::Length(5),
+    ])
+    .areas(cols[5]);
+    frame.render_widget(
+        Paragraph::new(format!("{:>3} ", icons.volume_icon(vol_pct))).style(if vol_pct == 0 {
+            Style::new().fg(Color::LightRed)
+        } else {
+            muted
+        }),
+        vol_mute,
+    );
+    app.hitboxes.add(vol_mute, HitAction::Mute);
+    frame.render_widget(Paragraph::new(render_volume_slider(app.config.volume, 8)), vol_bar);
+    app.hitboxes.add(vol_bar, HitAction::Volume);
+    frame.render_widget(
+        Paragraph::new(format!(" {vol_pct:>3}%"))
+            .style(muted)
+            .alignment(Alignment::Right),
+        vol_label,
+    );
 
     let duration = app.snapshot.duration_ms.filter(|&ms| ms > 0);
     let time = if let Some(duration) = duration {

@@ -1,6 +1,8 @@
 pub mod decode;
+pub mod eq;
 #[cfg(windows)]
 pub mod exclusive;
+pub mod normalize;
 pub mod shared;
 
 use crate::core::queue::QueueTransition;
@@ -352,6 +354,65 @@ fn allocate_output(
     })
 }
 
+struct CrossfadeState {
+    transition: QueueTransition,
+    playable: Playable,
+    next_dec: TrackDecoder,
+    next_norm: normalize::VolumeNormalizer,
+    progress_frames: usize,
+    total_frames: usize,
+}
+
+fn mix_crossfade_block(
+    out_block: &mut PcmBlock,
+    in_block: &PcmBlock,
+    channels: usize,
+    progress_frames: &mut usize,
+    total_frames: usize,
+) {
+    let total = total_frames.max(1) as f32;
+    for frame in 0..out_block.valid_frames {
+        let p = ((*progress_frames + frame) as f32 / total).clamp(0.0, 1.0);
+        let phase = p * std::f32::consts::FRAC_PI_2;
+        let out_gain = phase.cos();
+        let in_gain = phase.sin();
+        for ch in 0..channels {
+            let idx = frame * MAX_CHANNELS + ch;
+            let in_s = if frame < in_block.valid_frames {
+                in_block.samples[idx]
+            } else {
+                0.0
+            };
+            out_block.samples[idx] = out_block.samples[idx] * out_gain + in_s * in_gain;
+        }
+    }
+    *progress_frames += out_block.valid_frames;
+}
+
+fn finish_crossfade(
+    mut cf: CrossfadeState,
+    generation: u64,
+    shared: &Arc<OutputSharedState>,
+    prod: &mut ringbuf::HeapProd<PcmBlock>,
+    normalizer: &mut normalize::VolumeNormalizer,
+    eq: &mut eq::Equalizer,
+    pending_transition: &mut Option<(QueueTransition, Playable, TrackDecoder)>,
+) -> bool {
+    if let DecodeStep::Block(mut block) = cf.next_dec.next_block(generation)
+        && shared.arm_transition(cf.transition)
+    {
+        cf.next_norm.process_block(&mut block);
+        eq.process_block(&mut block);
+        block.transition = Some(cf.transition);
+        if prod.try_push(block).is_ok() {
+            *normalizer = cf.next_norm;
+            *pending_transition = Some((cf.transition, cf.playable, cf.next_dec));
+            return true;
+        }
+    }
+    false
+}
+
 fn reconnect_track(
     playable: &Playable,
     format: &OutputFormatInfo,
@@ -383,6 +444,20 @@ fn run_control_loop(
 ) {
     let mut out_info = initial_output.info().clone();
     let mut output = Some(initial_output);
+    let mut eq = eq::Equalizer::new(
+        out_info.sample_rate,
+        usize::from(out_info.channels),
+        false,
+        [0; eq::EQ_BANDS],
+    );
+    let mut norm_enabled = false;
+    let mut normalizer = normalize::VolumeNormalizer::new(
+        out_info.sample_rate,
+        usize::from(out_info.channels),
+        false,
+    );
+    let mut crossfade_secs: u8 = 0;
+    let mut crossfading: Option<CrossfadeState> = None;
     let mut current: Option<TrackDecoder> = None;
     let mut current_playable: Option<Playable> = None;
     let mut primed: Option<(QueueTransition, Playable, TrackDecoder)> = None;
@@ -476,6 +551,19 @@ fn run_control_loop(
                 AudioCommand::SetVolume(v) => {
                     pending_vol = Some(v.clamp(0.0, 1.0));
                 }
+                AudioCommand::SetEq { enabled, gains_db } => {
+                    eq.set_params(enabled, gains_db);
+                }
+                AudioCommand::SetNormalize(enabled) => {
+                    norm_enabled = enabled;
+                    normalizer.set_enabled(enabled);
+                    if let Some(cf) = crossfading.as_mut() {
+                        cf.next_norm.set_enabled(enabled);
+                    }
+                }
+                AudioCommand::SetCrossfadeSecs(secs) => {
+                    crossfade_secs = secs.min(10);
+                }
                 AudioCommand::Seek {
                     target_ms,
                     request_id,
@@ -557,6 +645,7 @@ fn run_control_loop(
                                 .store(generation, Ordering::Release);
                             primed = None;
                             pending_transition = None;
+                            crossfading = None;
                             let mut restarted_vod = false;
                             if let Some((decoder, position)) = resumed {
                                 let caps = decoder.capabilities();
@@ -576,6 +665,8 @@ fn run_control_loop(
                             if let Ok(mut m) = meta.lock() {
                                 m.output_format = Some(out_info.clone());
                             }
+                            eq.set_format(out_info.sample_rate, usize::from(out_info.channels));
+                            normalizer.set_format(out_info.sample_rate, usize::from(out_info.channels));
                             shared.paused.store(was_paused, Ordering::Release);
                             let _ = evt_tx.send(AudioEvent::DeviceConfirmed {
                                 request_id,
@@ -661,6 +752,7 @@ fn run_control_loop(
                     current_playable = None;
                     primed = None;
                     pending_transition = None;
+                    crossfading = None;
                     active_track_id = None;
                     playing = false;
                     if let Ok(mut m) = meta.lock() {
@@ -677,7 +769,8 @@ fn run_control_loop(
                     primed = None;
                     if let (Some(p), Some(transition)) = (playable, transition)
                         && transition.queue_revision == shared.current_queue_revision()
-                        && matches!(p.source, crate::core::types::TrackSource::Local(_))
+                        && (matches!(&p.source, TrackSource::Local(_))
+                            || matches!(&p.source, TrackSource::HttpVod { url, .. } if url.starts_with("cache://")))
                         && let Ok(dec) =
                             TrackDecoder::open(&p, out_info.sample_rate, out_info.channels, None)
                     {
@@ -693,6 +786,7 @@ fn run_control_loop(
                     pending_seek = None;
                     active_request_id = request_id;
                     pending_transition = None;
+                    crossfading = None;
                     generation += 1;
                     shared
                         .active_generation
@@ -700,6 +794,7 @@ fn run_control_loop(
                     shared.paused.store(true, Ordering::Release);
                     primed = None;
                     set_state(TransportState::Buffering, &meta, &evt_tx);
+                    normalizer.on_track_open(&playable.source);
 
                     let opened = TrackDecoder::open(
                         &playable,
@@ -717,12 +812,15 @@ fn run_control_loop(
                         } else {
                             0
                         };
-                        for _ in 0..16 {
+                        eq.reset();
+                        for _ in 0..4 {
                             if prod.vacant_len() == 0 {
                                 break;
                             }
                             match decoder.next_block(generation) {
-                                DecodeStep::Block(block) => {
+                                DecodeStep::Block(mut block) => {
+                                    normalizer.process_block(&mut block);
+                                    eq.process_block(&mut block);
                                     let _ = prod.try_push(block);
                                 }
                                 DecodeStep::Eof => break,
@@ -800,12 +898,15 @@ fn run_control_loop(
         {
             pending_transition = None;
             primed = None;
+            crossfading = None;
             generation += 1;
             shared
                 .active_generation
                 .store(generation, Ordering::Release);
             match dec.seek_ms(target_ms) {
                 Ok(actual_ms) => {
+                    normalizer.reset();
+                    eq.reset();
                     shared.position_ms.store(actual_ms, Ordering::Release);
                     let _ = evt_tx.send(AudioEvent::SeekCompleted {
                         request_id,
@@ -848,22 +949,120 @@ fn run_control_loop(
         if current.is_some() && pending_transition.is_none() {
             let mut pushed = 0;
             while prod.vacant_len() > 0 && pushed < 8 {
+                if crossfading
+                    .as_ref()
+                    .is_some_and(|cf| cf.progress_frames >= cf.total_frames)
+                {
+                    let cf = crossfading.take().unwrap();
+                    if finish_crossfade(
+                        cf,
+                        generation,
+                        &shared,
+                        &mut prod,
+                        &mut normalizer,
+                        &mut eq,
+                        &mut pending_transition,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
                 let step = match current.as_mut() {
                     Some(d) => d.next_block(generation),
                     None => break,
                 };
                 match step {
-                    DecodeStep::Block(b) => {
+                    DecodeStep::Block(mut b) => {
+                        normalizer.process_block(&mut b);
+                        let cur_dur = current.as_ref().and_then(|d| d.capabilities().duration_ms);
+                        if crossfading.is_none()
+                            && crossfade_secs > 0
+                            && let Some(dur) = cur_dur
+                            && dur >= 3_000
+                        {
+                            let cf_ms = (u64::from(crossfade_secs) * 1000).min(dur / 3);
+                            if b.end_ms + cf_ms >= dur
+                                && let Some((transition, playable, next_dec)) = primed.take()
+                            {
+                                let mut next_norm = normalize::VolumeNormalizer::new(
+                                    out_info.sample_rate,
+                                    usize::from(out_info.channels),
+                                    norm_enabled,
+                                );
+                                next_norm.on_track_open(&playable.source);
+                                let total_frames = ((cf_ms * u64::from(out_info.sample_rate))
+                                    / 1000)
+                                    .max(BLOCK_FRAMES as u64)
+                                    as usize;
+                                crossfading = Some(CrossfadeState {
+                                    transition,
+                                    playable,
+                                    next_dec,
+                                    next_norm,
+                                    progress_frames: 0,
+                                    total_frames,
+                                });
+                            }
+                        }
+                        if let Some(mut cf) = crossfading.take() {
+                            match cf.next_dec.next_block(generation) {
+                                DecodeStep::Block(mut next_b) => {
+                                    cf.next_norm.process_block(&mut next_b);
+                                    mix_crossfade_block(
+                                        &mut b,
+                                        &next_b,
+                                        usize::from(out_info.channels),
+                                        &mut cf.progress_frames,
+                                        cf.total_frames,
+                                    );
+                                    crossfading = Some(cf);
+                                }
+                                DecodeStep::Eof | DecodeStep::Error(_) => {}
+                            }
+                        } else if crossfade_secs > 0
+                            && primed.is_none()
+                            && let Some(dur) = cur_dur
+                            && dur >= 3_000
+                        {
+                            let fade_ms = (u64::from(crossfade_secs) * 1000).min(dur / 3).min(2_000);
+                            if b.end_ms + fade_ms >= dur {
+                                let rem = dur.saturating_sub(b.end_ms) as f32 / fade_ms as f32;
+                                let gain = (rem.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin();
+                                for frame in 0..b.valid_frames {
+                                    for ch in 0..usize::from(out_info.channels) {
+                                        b.samples[frame * MAX_CHANNELS + ch] *= gain;
+                                    }
+                                }
+                            }
+                        }
+                        eq.process_block(&mut b);
                         if prod.try_push(b).is_err() {
                             break;
                         }
                         pushed += 1;
                     }
                     DecodeStep::Eof => {
+                        if let Some(cf) = crossfading.take()
+                            && finish_crossfade(
+                                cf,
+                                generation,
+                                &shared,
+                                &mut prod,
+                                &mut normalizer,
+                                &mut eq,
+                                &mut pending_transition,
+                            )
+                        {
+                            break;
+                        }
                         if let Some((transition, playable, mut decoder)) = primed.take()
                             && let DecodeStep::Block(mut block) = decoder.next_block(generation)
                             && shared.arm_transition(transition)
                         {
+                            normalizer.on_track_open(&playable.source);
+                            normalizer.process_block(&mut block);
+                            eq.reset();
+                            eq.process_block(&mut block);
                             block.transition = Some(transition);
                             let _ = prod.try_push(block);
                             pending_transition = Some((transition, playable, decoder));
@@ -930,8 +1129,7 @@ fn report_source_error(
 mod tests {
     use super::*;
     use crate::core::fft::{AudioAnalyzer, FFT_SIZE};
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use crate::core::stream::http_source::tests::{Server, ranged_response, response};
 
     fn simulated_output(
         device: Option<&str>,
@@ -1120,51 +1318,18 @@ mod tests {
     #[test]
     fn reconnect_seeks_range_vod_and_restarts_vod_without_range() {
         for seekable in [true, false] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/fixture.wav", listener.local_addr().unwrap());
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut reader = BufReader::new(&stream);
-                let mut request = String::new();
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                    request.push_str(&line);
-                }
-                assert!(request.to_ascii_lowercase().contains("range: bytes=0-"));
-                let body = wave_fixture();
-                let status = if seekable {
-                    "206 Partial Content"
-                } else {
-                    "200 OK"
-                };
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
-                )
-                .unwrap();
+            let body = wave_fixture();
+            let server = Server::start(move |request| {
                 if seekable {
-                    write!(
-                        stream,
-                        "Content-Range: bytes 0-{}/{}\r\n",
-                        body.len() - 1,
-                        body.len()
-                    )
-                    .unwrap();
+                    ranged_response(&body, request)
+                } else {
+                    response("200 OK", "", &body)
                 }
-                stream.write_all(b"\r\n").unwrap();
-                stream.write_all(&body).unwrap();
             });
             let playable = Playable {
                 track_id: 1,
                 source: TrackSource::HttpVod {
-                    url,
+                    url: server.url.clone(),
                     ext: "wav".into(),
                     headers: Vec::new(),
                     cover_url: None,
@@ -1182,6 +1347,14 @@ mod tests {
             let (icy_tx, _) = bounded(1);
             let (mut decoder, position) =
                 reconnect_track(&playable, &format, 1500, icy_tx).unwrap();
+            assert!(
+                server
+                    .requests()
+                    .first()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("range: bytes=0-")
+            );
             assert_eq!(decoder.capabilities().seekable, seekable);
             assert_eq!(position, if seekable { 1500 } else { 0 });
             let DecodeStep::Block(block) = decoder.next_block(2) else {
@@ -1189,7 +1362,129 @@ mod tests {
             };
             assert_eq!(block.start_ms, position);
             assert_eq!(block.samples[0].is_sign_positive(), seekable);
-            server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn crossfade_mixes_and_transitions_cleanly_between_tracks() {
+        let mut out_b = PcmBlock {
+            valid_frames: BLOCK_FRAMES,
+            ..PcmBlock::default()
+        };
+        let mut in_b = PcmBlock {
+            valid_frames: BLOCK_FRAMES,
+            ..PcmBlock::default()
+        };
+        for i in 0..BLOCK_FRAMES {
+            out_b.samples[i * MAX_CHANNELS] = 1.0;
+            in_b.samples[i * MAX_CHANNELS] = 1.0;
+        }
+        let mut progress = 0;
+        mix_crossfade_block(&mut out_b, &in_b, 1, &mut progress, BLOCK_FRAMES * 2);
+        assert_eq!(progress, BLOCK_FRAMES);
+        // At start of equal-power crossfade, gain is ~1.0; mid-fade cos(pi/4)+sin(pi/4) ~ 1.414
+        assert!((out_b.samples[0] - 1.0).abs() < 0.01);
+        assert!(out_b.samples[(BLOCK_FRAMES - 1) * MAX_CHANNELS] > 1.3);
+
+        // End-to-end stream test with two 4s WAV files and 2s crossfade
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("crossfade-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let make_wav = |name: &str, amp: i16| -> std::path::PathBuf {
+            let path = dir.join(name);
+            let samples = 48_000 * 4;
+            let size = (samples * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + size as usize);
+            wav.extend(b"RIFF");
+            wav.extend((36 + size).to_le_bytes());
+            wav.extend(b"WAVEfmt ");
+            wav.extend(16u32.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(1u16.to_le_bytes());
+            wav.extend(48_000u32.to_le_bytes());
+            wav.extend(96_000u32.to_le_bytes());
+            wav.extend(2u16.to_le_bytes());
+            wav.extend(16u16.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend(size.to_le_bytes());
+            for _ in 0..samples {
+                wav.extend(amp.to_le_bytes());
+            }
+            std::fs::write(&path, wav).unwrap();
+            path
+        };
+        let p1 = make_wav("t1.wav", 8_000);
+        let p2 = make_wav("t2.wav", 8_000);
+
+        let (mut engine, mut pull) = AudioEngine::for_stream_test();
+        engine.cmd_tx.send(AudioCommand::SetCrossfadeSecs(2)).unwrap();
+        engine.cmd_tx.send(AudioCommand::SetNormalize(true)).unwrap();
+        let play1 = Playable {
+            track_id: 101,
+            source: TrackSource::Local(p1),
+            title: "T1".into(),
+            artist: "A".into(),
+            duration_ms: Some(4_000),
+        };
+        let play2 = Playable {
+            track_id: 102,
+            source: TrackSource::Local(p2),
+            title: "T2".into(),
+            artist: "A".into(),
+            duration_ms: Some(4_000),
+        };
+        engine
+            .cmd_tx
+            .send(AudioCommand::Open {
+                playable: play1,
+                autoplay: true,
+                resume_ms: None,
+                request_id: 1,
+            })
+            .unwrap();
+        let mut q = crate::core::queue::QueueState::default();
+        q.replace(
+            vec![
+                (101, crate::core::queue::QueueSource::Local),
+                (102, crate::core::queue::QueueSource::Local),
+            ],
+            0,
+            false,
+        );
+        engine.set_queue_revision(q.revision);
+        let transition = q.transition(1, 55).unwrap();
+        engine
+            .cmd_tx
+            .send(AudioCommand::PrimeNext {
+                playable: Some(play2),
+                transition: Some(transition),
+            })
+            .unwrap();
+
+        let mut transitioned = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let mut got = false;
+            while let Some(b) = pull() {
+                assert!(b.samples.iter().all(|s| s.is_finite()));
+                got = true;
+            }
+            while let Ok(evt) = engine.evt_rx.try_recv() {
+                if let AudioEvent::TrackChanged { track_id, .. } = evt {
+                    assert_eq!(track_id, 102);
+                    transitioned = true;
+                }
+            }
+            if transitioned {
+                break;
+            }
+            if !got {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(transitioned, "expected crossfade TrackChanged to track 102");
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

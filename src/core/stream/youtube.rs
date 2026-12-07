@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -124,35 +125,47 @@ pub(crate) fn hidden_cmd(bin: &PathBuf) -> Command {
     cmd
 }
 
-fn run_yt_dlp_with_auth(
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(gen_ref, seq)| gen_ref.load(Ordering::Acquire) != seq)
+}
+
+fn run_yt_dlp(
     bin: &PathBuf,
     args: &[&str],
     session: &Session,
+    use_cookies: bool,
+    cancel: Option<(&AtomicU64, u64)>,
 ) -> Result<std::process::Output, String> {
     if !session.active() {
         return Err("Сессия YouTube завершена".into());
     }
+    if is_cancelled(cancel) {
+        return Err("Отменено".into());
+    }
     let mut command = hidden_cmd(bin);
-    command.args(["--ignore-config", "--no-cache-dir", "--no-plugin-dirs"]);
-    let cookies = session.cookies().map(|jar| jar.export()).transpose()?;
+    command.args(["--ignore-config", "--no-plugin-dirs"]);
+    let cookies = if use_cookies {
+        session.cookies().map(|jar| jar.export()).transpose()?
+    } else {
+        None
+    };
     if let Some(cookies) = &cookies {
         command.arg("--cookies").arg(cookies.path());
     }
     if !session.active() {
         return Err("Сессия YouTube завершена".into());
     }
+    if is_cancelled(cancel) {
+        return Err("Отменено".into());
+    }
     command.args(args);
-    let output = if let Some(cookies) = cookies {
-        let result = run_authenticated(&mut command, session);
+    let output = run_cancellable(&mut command, session, cancel);
+    if let Some(cookies) = cookies {
         cookies
             .close()
             .map_err(|_| "Не удалось очистить временные cookies")?;
-        result?
-    } else {
-        command
-            .output()
-            .map_err(|_| "Не удалось запустить yt-dlp")?
-    };
+    }
+    let output = output?;
     if output.status.success() {
         return Ok(output);
     }
@@ -161,12 +174,24 @@ fn run_yt_dlp_with_auth(
         Err("Для yt-dlp нужен JS runtime, например Deno".into())
     } else if stderr.contains("Sign in") || stderr.contains("cookies") {
         Err("YouTube требует вход. Подключи действующие cookies в настройках".into())
+    } else if let Some(err_line) = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("ERROR:") || !line.is_empty())
+    {
+        let snippet: String = err_line.chars().take(120).collect();
+        Err(format!("yt-dlp: {snippet}"))
     } else {
         Err("yt-dlp не получил доступ к аудио".into())
     }
 }
 
-fn run_authenticated(command: &mut Command, session: &Session) -> Result<Output, &'static str> {
+fn run_cancellable(
+    command: &mut Command,
+    session: &Session,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<Output, &'static str> {
     fn drain(reader: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut reader = reader.take(2 * 1024 * 1024);
@@ -191,9 +216,14 @@ fn run_authenticated(command: &mut Command, session: &Session) -> Result<Output,
             let _ = child.wait();
             return Err("Сессия YouTube завершена");
         }
+        if is_cancelled(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Отменено");
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -291,11 +321,18 @@ pub fn invalidate_resolved(id: &str) {
     RESOLVED_CACHE.lock().unwrap().invalidate(id);
 }
 
-fn resolve_cached(
+pub fn clear_resolved_cache() {
+    let mut cache = RESOLVED_CACHE.lock().unwrap();
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.entries.clear();
+    crate::core::stream::http_source::clear_prewarm_cache();
+}
+
+fn resolve_cached_with_policy(
     cache: &Mutex<ResolvedCache>,
     id: &str,
     force_refresh: bool,
-    resolve: impl FnOnce() -> Result<ResolvedSource, String>,
+    resolve: impl FnOnce() -> Result<(ResolvedSource, bool), String>,
 ) -> Result<ResolvedSource, String> {
     let generation = {
         let mut cache = cache.lock().unwrap();
@@ -306,13 +343,25 @@ fn resolve_cached(
         }
         cache.generation
     };
-    let resolved = resolve()?;
-    let mut cache = cache.lock().unwrap();
-    let now = SystemTime::now();
-    if cache.generation == generation && (force_refresh || cache.get(id, now).is_none()) {
-        cache.insert(&resolved, now);
+    let (resolved, cacheable) = resolve()?;
+    if cacheable {
+        let mut cache = cache.lock().unwrap();
+        let now = SystemTime::now();
+        if cache.generation == generation && (force_refresh || cache.get(id, now).is_none()) {
+            cache.insert(&resolved, now);
+        }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+fn resolve_cached(
+    cache: &Mutex<ResolvedCache>,
+    id: &str,
+    force_refresh: bool,
+    resolve: impl FnOnce() -> Result<ResolvedSource, String>,
+) -> Result<ResolvedSource, String> {
+    resolve_cached_with_policy(cache, id, force_refresh, || resolve().map(|r| (r, true)))
 }
 
 pub struct ResolveRequest {
@@ -320,6 +369,7 @@ pub struct ResolveRequest {
     pub item: YtTrackItem,
     pub force_refresh: bool,
     pub session: Session,
+    pub cancel_seq: u64,
 }
 
 pub struct ResolveResponse {
@@ -327,7 +377,11 @@ pub struct ResolveResponse {
     pub result: Result<ResolvedSource, String>,
 }
 
-pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<ResolveRequest> {
+pub fn spawn_resolver_cancellable(
+    name: &str,
+    responses: Sender<ResolveResponse>,
+    active_gen: Arc<AtomicU64>,
+) -> Sender<ResolveRequest> {
     let (tx, rx) = bounded::<ResolveRequest>(8);
     std::thread::Builder::new()
         .name(name.into())
@@ -338,24 +392,25 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
                 while let Ok(newer) = rx.try_recv() {
                     request = newer;
                 }
-                let resolve = || {
-                    yt_resolve(
-                        &agent,
-                        &request.item,
-                        request.force_refresh,
-                        &request.session,
-                    )
-                };
+                if request.cancel_seq != active_gen.load(Ordering::Acquire) {
+                    continue;
+                }
                 let result = if !request.session.active() {
                     Err("Сессия YouTube завершена".into())
-                } else if request.session.cookies().is_some() {
-                    resolve()
                 } else {
-                    resolve_cached(
+                    resolve_cached_with_policy(
                         &RESOLVED_CACHE,
                         &request.item.id,
                         request.force_refresh,
-                        resolve,
+                        || {
+                            yt_resolve_with_policy(
+                                &agent,
+                                &request.item,
+                                request.force_refresh,
+                                &request.session,
+                                Some((active_gen.as_ref(), request.cancel_seq)),
+                            )
+                        },
                     )
                 };
                 if responses
@@ -370,6 +425,58 @@ pub fn spawn_resolver(name: &str, responses: Sender<ResolveResponse>) -> Sender<
             }
         })
         .expect("Не удалось запустить resolver YouTube");
+    tx
+}
+
+pub fn spawn_prefetch_pool(
+    responses: Sender<ResolveResponse>,
+    workers: usize,
+) -> Sender<ResolveRequest> {
+    let (tx, rx) = bounded::<ResolveRequest>(16);
+    for idx in 0..workers.max(1) {
+        let rx = rx.clone();
+        let responses = responses.clone();
+        std::thread::Builder::new()
+            .name(format!("ytm-prefetch-{idx}"))
+            .spawn(move || {
+                let agent = innertube::player_agent();
+                while let Ok(request) = rx.recv() {
+                    let result = if !request.session.active() {
+                        Err("Сессия YouTube завершена".into())
+                    } else {
+                        resolve_cached_with_policy(
+                            &RESOLVED_CACHE,
+                            &request.item.id,
+                            request.force_refresh,
+                            || {
+                                yt_resolve_with_policy(
+                                    &agent,
+                                    &request.item,
+                                    request.force_refresh,
+                                    &request.session,
+                                    None,
+                                )
+                            },
+                        )
+                    };
+                    if let Ok(ref resolved) = result
+                        && let TrackSource::HttpVod { url, headers, .. } = &resolved.source
+                    {
+                        crate::core::stream::http_source::prewarm_url(url, headers);
+                    }
+                    if responses
+                        .send(ResolveResponse {
+                            key: request.key,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("Не удалось запустить prefetch YouTube");
+    }
     tx
 }
 
@@ -389,61 +496,149 @@ fn runtime_warning(message: &str) -> bool {
         || lower.contains("challenge solving")
 }
 
-fn yt_resolve(
+fn probe_direct_audio(
+    agent: &ureq::Agent,
+    url: &str,
+    user_agent: &str,
+    range: &str,
+) -> Result<(), ureq::Error> {
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let mut req = agent
+            .get(url)
+            .header("User-Agent", user_agent)
+            .header("Range", range);
+        if attempt > 0 {
+            req = req.header("Connection", "close");
+        }
+        match req.call() {
+            Ok(_) => return Ok(()),
+            Err(err) if innertube::is_retryable_error(&err) && attempt == 0 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+enum InnerTubeOutcome {
+    Resolved(ResolvedSource),
+    NeedsAuth,
+    Unavailable,
+    Cancelled,
+}
+
+fn resolve_via_innertube(
+    agent: &ureq::Agent,
+    item: &YtTrackItem,
+    session: &Session,
+    cancel: Option<(&AtomicU64, u64)>,
+    probe: bool,
+) -> InnerTubeOutcome {
+    for client in innertube::PLAYER_CLIENTS {
+        if is_cancelled(cancel) {
+            return InnerTubeOutcome::Cancelled;
+        }
+        let Some(root) = innertube::fetch_player_client(agent, &item.id, client, || {
+            is_cancelled(cancel) || !session.active()
+        }) else {
+            if is_cancelled(cancel) {
+                return InnerTubeOutcome::Cancelled;
+            }
+            continue;
+        };
+        if is_cancelled(cancel) {
+            return InnerTubeOutcome::Cancelled;
+        }
+        if let Some(audio) = innertube::direct_audio(&root) {
+            let mut updated = item.clone();
+            let details = &root["videoDetails"];
+            if updated.title.starts_with("YouTube · ")
+                && let Some(title) = details["title"].as_str()
+            {
+                updated.title = title.into();
+            }
+            if matches!(updated.artist.as_str(), "YouTube" | "YouTube Music")
+                && let Some(author) = details["author"].as_str()
+            {
+                updated.artist = author.replace(" - Topic", "");
+            }
+            updated.thumbnail = updated.thumbnail.or_else(|| {
+                details
+                    .pointer("/thumbnail/thumbnails")?
+                    .as_array()?
+                    .last()?["url"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            updated.duration_ms = Some(audio.duration_ms);
+            let resolved = ResolvedSource {
+                source: TrackSource::HttpVod {
+                    url: audio.url.into(),
+                    ext: audio.ext.into(),
+                    headers: vec![("User-Agent".into(), client.user_agent.into())],
+                    cover_url: updated.thumbnail.clone(),
+                },
+                duration_ms: updated.duration_ms,
+                item: updated,
+            };
+            if resolved.url_is_fresh()
+                && (!probe
+                    || probe_direct_audio(agent, audio.url, client.user_agent, "bytes=0-0").is_ok())
+            {
+                crate::core::stream::audio_cache::register_url(
+                    audio.url,
+                    &resolved.item.id,
+                    audio.ext,
+                );
+                return InnerTubeOutcome::Resolved(resolved);
+            }
+        } else if innertube::playability_needs_auth(&root) {
+            return InnerTubeOutcome::NeedsAuth;
+        }
+    }
+    InnerTubeOutcome::Unavailable
+}
+
+fn yt_resolve_with_policy(
     agent: &ureq::Agent,
     item: &YtTrackItem,
     force_refresh: bool,
     session: &Session,
-) -> Result<ResolvedSource, String> {
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Result<(ResolvedSource, bool), String> {
+    if is_cancelled(cancel) {
+        return Err("Отменено".into());
+    }
     if !valid_video_id(&item.id) {
         return Err("Некорректный идентификатор видео YouTube".into());
     }
-    let helper = find_yt_dlp();
-    if (session.cookies().is_none() || helper.is_none())
-        && let Some(root) = innertube::fetch_player(agent, &item.id)
-        && let Some(audio) = innertube::direct_audio(&root)
-    {
-        let mut item = item.clone();
-        let details = &root["videoDetails"];
-        if item.title.starts_with("YouTube · ")
-            && let Some(title) = details["title"].as_str()
-        {
-            item.title = title.into();
-        }
-        if matches!(item.artist.as_str(), "YouTube" | "YouTube Music")
-            && let Some(author) = details["author"].as_str()
-        {
-            item.artist = author.replace(" - Topic", "");
-        }
-        item.thumbnail = item.thumbnail.or_else(|| {
-            details
-                .pointer("/thumbnail/thumbnails")?
-                .as_array()?
-                .last()?["url"]
-                .as_str()
-                .map(str::to_owned)
-        });
-        item.duration_ms = Some(audio.duration_ms);
-        let resolved = ResolvedSource {
-            source: TrackSource::HttpVod {
-                url: audio.url.into(),
-                ext: audio.ext.into(),
-                headers: vec![("User-Agent".into(), innertube::PLAYER_USER_AGENT.into())],
-                cover_url: item.thumbnail.clone(),
+    if force_refresh {
+        crate::core::stream::audio_cache::remove(&item.id);
+    } else if let Some((cached_url, ext)) = crate::core::stream::audio_cache::lookup(&item.id) {
+        return Ok((
+            ResolvedSource {
+                item: item.clone(),
+                source: TrackSource::HttpVod {
+                    url: cached_url,
+                    ext,
+                    headers: Vec::new(),
+                    cover_url: item.thumbnail.clone(),
+                },
+                duration_ms: item.duration_ms,
             },
-            duration_ms: item.duration_ms,
-            item,
-        };
-        // After a rejected URL, verify the replacement before giving it the last retry.
-        if resolved.url_is_fresh()
-            && (!force_refresh
-                || agent
-                    .get(audio.url)
-                    .header("Range", "bytes=0-0")
-                    .call()
-                    .is_ok())
-        {
-            return Ok(resolved);
+            true,
+        ));
+    }
+    let helper = find_yt_dlp();
+    let mut innertube_needs_auth = false;
+    if !force_refresh || helper.is_none() {
+        match resolve_via_innertube(agent, item, session, cancel, force_refresh) {
+            InnerTubeOutcome::Resolved(resolved) => return Ok((resolved, true)),
+            InnerTubeOutcome::Cancelled => return Err("Отменено".into()),
+            InnerTubeOutcome::NeedsAuth => innertube_needs_auth = true,
+            InnerTubeOutcome::Unavailable => {}
         }
     }
 
@@ -459,11 +654,12 @@ fn yt_resolve(
         "--no-playlist",
         "--no-warnings",
         "--socket-timeout",
-        "8",
+        "10",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
         "--skip-download",
-        "--extractor-args",
-        // Preserve the helper's compatible clients in the same process.
-        "youtube:player_client=android_vr,ios,web,default",
         "-f",
         "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
         "--print",
@@ -474,8 +670,29 @@ fn yt_resolve(
     if let Some(runtime) = find_js_runtime() {
         args.splice(0..0, ["--js-runtimes", runtime]);
     }
-    let out = run_yt_dlp_with_auth(&bin, &args, session)
-        .map_err(|message| format!("Аудио трека недоступно. {message}"))?;
+    let (out, cacheable) = if innertube_needs_auth && session.cookies().is_some() {
+        match run_yt_dlp(&bin, &args, session, true, cancel) {
+            Ok(out) => (out, false),
+            Err(auth_err) => return Err(format!("Аудио трека недоступно. {auth_err}")),
+        }
+    } else {
+        match run_yt_dlp(&bin, &args, session, false, cancel) {
+            Ok(out) => (out, true),
+            Err(anon_err) => {
+                if is_cancelled(cancel) {
+                    return Err(anon_err);
+                }
+                if session.cookies().is_some() {
+                    match run_yt_dlp(&bin, &args, session, true, cancel) {
+                        Ok(out) => (out, false),
+                        Err(auth_err) => return Err(format!("Аудио трека недоступно. {auth_err}")),
+                    }
+                } else {
+                    return Err(format!("Аудио трека недоступно. {anon_err}"));
+                }
+            }
+        }
+    };
 
     let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
         return Err("Некорректный JSON от yt-dlp".into());
@@ -529,17 +746,21 @@ fn yt_resolve(
     }
     updated.duration_ms = duration_ms;
     updated.thumbnail = cover_url.clone();
+    crate::core::stream::audio_cache::register_url(stream_url, &updated.id, &ext);
 
-    Ok(ResolvedSource {
-        item: updated,
-        source: TrackSource::HttpVod {
-            url: stream_url.to_string(),
-            ext,
-            headers,
-            cover_url,
+    Ok((
+        ResolvedSource {
+            item: updated,
+            source: TrackSource::HttpVod {
+                url: stream_url.to_string(),
+                ext,
+                headers,
+                cover_url,
+            },
+            duration_ms,
         },
-        duration_ms,
-    })
+        cacheable,
+    ))
 }
 
 fn yt_download(
@@ -568,7 +789,7 @@ fn yt_download(
         url.as_str(),
     ];
 
-    run_yt_dlp_with_auth(&bin, &args, session)?;
+    run_yt_dlp(&bin, &args, session, session.cookies().is_some(), None)?;
     Ok((item.title.clone(), dest_dir.clone()))
 }
 
@@ -702,5 +923,110 @@ mod tests {
         assert!(
             matches!(cached.source, TrackSource::HttpVod { url, .. } if url.ends_with("/fresh"))
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn live_ytm_smoke() {
+        use crate::core::audio::decode::{DecodeStep, TrackDecoder};
+        use crate::core::stream::http_source::RangeMediaSource;
+        use crate::core::types::Playable;
+        use crate::core::ytm::innertube::{MusicApi, agent, player_agent};
+        use crate::core::ytm::model::BrowseTarget;
+        use std::io::Read;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let catalog = agent();
+        let cancel = AtomicBool::new(false);
+        let api = MusicApi::new(&catalog, None, &cancel);
+        for trial in 1..=5 {
+            let page = api
+                .page(&BrowseTarget::Home, None)
+                .unwrap_or_else(|e| panic!("Home trial {trial} failed: {e:?}"));
+            assert!(
+                !page.shelves.is_empty(),
+                "Home trial {trial} returned empty shelves"
+            );
+            println!(
+                "Home trial {trial}/5: OK ({} shelves)",
+                page.shelves.len()
+            );
+        }
+
+        let p_agent = player_agent();
+        for (idx, video_id) in ["dQw4w9WgXcQ", "1trIirX1T7o"].into_iter().enumerate() {
+            let YtmItem::Track { item, .. } = track(
+                video_id,
+                format!("YouTube · {video_id}"),
+                "YouTube Music".into(),
+                None,
+                None,
+                None,
+            ) else {
+                unreachable!()
+            };
+            let t0 = Instant::now();
+            let (resolved, cacheable) =
+                yt_resolve_with_policy(&p_agent, &item, false, &Session::Guest, None)
+                    .unwrap_or_else(|e| panic!("yt_resolve_with_policy({video_id}) failed: {e}"));
+            let elapsed_ms = t0.elapsed().as_millis();
+            let TrackSource::HttpVod {
+                url, ext, headers, ..
+            } = resolved.source
+            else {
+                panic!("expected HttpVod source");
+            };
+            let ua = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            assert!(
+                ua.contains("youtubeproducer") || ua.contains("Safari"),
+                "expected pure-Rust InnerTube UA for {video_id}, got: {ua}"
+            );
+            println!(
+                "yt_resolve[{video_id}]: OK in {elapsed_ms}ms (cacheable={cacheable}, ext={ext}, title={})",
+                resolved.item.title
+            );
+
+            if idx == 0 {
+                let mut src = RangeMediaSource::open_streaming(url.clone(), headers.clone())
+                    .expect("RangeMediaSource::open_streaming failed");
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut total = 0usize;
+                while total < 1024 * 1024 {
+                    let n = src.read(&mut buf).expect("RangeMediaSource::read failed");
+                    assert!(n > 0, "unexpected EOF at {total} bytes");
+                    total += n;
+                }
+                println!("RangeMediaSource::open_streaming: OK (read {total} bytes)");
+            }
+
+            let playable = Playable {
+                track_id: (idx as u64) + 1,
+                source: TrackSource::HttpVod {
+                    url,
+                    ext,
+                    headers,
+                    cover_url: resolved.item.thumbnail.clone(),
+                },
+                title: resolved.item.title,
+                artist: resolved.item.artist,
+                duration_ms: resolved.duration_ms,
+            };
+            let mut decoder =
+                TrackDecoder::open(&playable, 48_000, 2, None).expect("TrackDecoder::open failed");
+            let mut blocks = 0usize;
+            while blocks < 4 {
+                match decoder.next_block(1) {
+                    DecodeStep::Block(_) => blocks += 1,
+                    DecodeStep::Eof => panic!("unexpected EOF after {blocks} PCM blocks"),
+                    DecodeStep::Error(e) => panic!("decode error on {video_id}: {e}"),
+                }
+            }
+            println!("TrackDecoder[{video_id}]: OK (decoded {blocks} PCM blocks)");
+        }
     }
 }

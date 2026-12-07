@@ -17,6 +17,11 @@ pub enum SettingsAction {
     OutputMode,
     InstallHelper,
     YtmAccount(AccountAction),
+    NormalizeVolume,
+    Crossfade,
+    SleepTimer,
+    ClearAudioCache,
+    DiscordRpc,
     PlayerView,
     Visualizer,
     CoverMode,
@@ -287,6 +292,52 @@ fn rows(app: &App) -> Vec<Row> {
         rows.push(Row::info("account_status", message));
     }
 
+    rows.push(Row::section("Воспроизведение"));
+    let mut norm_row = Row::action(
+        SettingsAction::NormalizeVolume,
+        if app.config.normalize_volume {
+            "Автогромкость (ReplayGain/AGC) · вкл"
+        } else {
+            "Автогромкость (ReplayGain/AGC) · выкл"
+        },
+    );
+    norm_row.active = app.config.normalize_volume;
+    rows.push(norm_row);
+    let cf_label = if app.config.crossfade_secs == 0 {
+        "Crossfade · выкл  [←/→ или Enter]".to_owned()
+    } else {
+        format!("Crossfade · {}с  [←/→ или Enter]", app.config.crossfade_secs)
+    };
+    let mut cf_row = Row::action(SettingsAction::Crossfade, cf_label);
+    cf_row.active = app.config.crossfade_secs > 0;
+    rows.push(cf_row);
+    let sleep_label = app.sleep_timer_label();
+    let mut sleep_row = Row::action(
+        SettingsAction::SleepTimer,
+        format!("Таймер сна · {sleep_label}  [←/→ или Enter]"),
+    );
+    sleep_row.active = app.sleep_timer != crate::app::SleepTimer::Off;
+    rows.push(sleep_row);
+
+    rows.push(Row::section("Кэш и интеграции"));
+    let (cached_count, cached_bytes) = crate::core::stream::audio_cache::stats();
+    let cached_mb = cached_bytes as f64 / (1024.0 * 1024.0);
+    rows.push(Row::action(
+        SettingsAction::ClearAudioCache,
+        format!("Кэш аудио · {cached_mb:.1} МБ ({cached_count} треков) · Enter очистить"),
+    ));
+    let mut rpc_row = Row::action(
+        SettingsAction::DiscordRpc,
+        if app.config.discord_rpc {
+            "Discord Rich Presence · вкл"
+        } else {
+            "Discord Rich Presence · выкл"
+        },
+    );
+    rpc_row.active = app.config.discord_rpc;
+    rows.push(rpc_row);
+    rows.push(Row::info("discord_status", app.discord.status().label()));
+
     rows.push(Row::section("Интерфейс"));
     rows.extend([
         Row::action(
@@ -342,6 +393,17 @@ pub fn focused(app: &App) -> SettingsAction {
         .unwrap_or(SettingsAction::Close)
 }
 
+pub fn adjust(app: &mut App, delta: isize) {
+    match focused(app) {
+        SettingsAction::NormalizeVolume => app.toggle_normalize_volume(),
+        SettingsAction::Crossfade => app.cycle_crossfade(delta),
+        SettingsAction::SleepTimer => app.cycle_sleep_timer_dir(delta),
+        SettingsAction::DiscordRpc => app.toggle_discord_rpc(),
+        _ => {}
+    }
+    app.hitboxes.invalidate();
+}
+
 pub fn activate(app: &mut App, action: SettingsAction) {
     match action {
         SettingsAction::Close => app.close_settings(),
@@ -352,6 +414,11 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::InstallHelper if !app.ytm.capabilities.helper => app.install_yt_dlp(),
         SettingsAction::InstallHelper => {}
         SettingsAction::YtmAccount(action) => app.ytm_account_action(action),
+        SettingsAction::NormalizeVolume => app.toggle_normalize_volume(),
+        SettingsAction::Crossfade => app.cycle_crossfade(1),
+        SettingsAction::SleepTimer => app.cycle_sleep_timer(),
+        SettingsAction::ClearAudioCache => app.clear_audio_cache(),
+        SettingsAction::DiscordRpc => app.toggle_discord_rpc(),
         SettingsAction::PlayerView => app.cycle_player_view(),
         SettingsAction::Visualizer => app.cycle_visualizer_mode(),
         SettingsAction::CoverMode => app.cycle_cover_mode(),
@@ -396,7 +463,7 @@ pub fn draw_settings_overlay(frame: &mut Frame, app: &mut App, area: Rect) {
 
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        block.title_bottom(format!(" Tab / ↑↓ · Enter · Esc {arrows}")),
+        block.title_bottom(format!(" Tab / ↑↓ · ←→ · Enter · Esc {arrows}")),
         popup,
     );
     let close = Rect::new(popup.right() - 4, popup.y, 3, 1);

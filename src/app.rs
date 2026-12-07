@@ -8,18 +8,22 @@ use self::transport::Transport;
 use self::ytm::YtmState;
 use crate::config::{
     AppConfig, LibraryOrigin, StartupLibrary, library_cache_path, load_config, normalize_roots,
-    resolve_startup_library, suggested_music_folders,
+    resolve_startup_library, session_path, suggested_music_folders,
 };
 use crate::core::art::{ArtLoaded, ArtRequest, CoverRenderer, CoverTexture, spawn_art_worker};
 use crate::core::audio::AudioEngine;
+use crate::core::audio::eq::{EQ_BANDS, EQ_MAX_DB, EQ_MIN_DB, EqPreset};
 use crate::core::audio::shared::list_output_devices;
+use crate::core::discord::{DiscordActivity, DiscordRpc};
 use crate::core::fft::AudioAnalyzer;
-use crate::core::library::{LibraryEvent, index::deduplicate_roots};
+use crate::core::library::{LibraryEvent, index::deduplicate_roots, inspect_file, stable_track_id};
 use crate::core::lyrics::{LyricsLoaded, LyricsRequest, LyricsState, spawn_lyrics_worker};
-use crate::core::queue::{QueueSource, QueueState};
+use crate::core::media_controls::{MediaControls, MediaKeyAction, MediaMetadata};
+use crate::core::queue::{QueueEntry, QueueSource, QueueState, ytm_track_id};
+use crate::core::session_store::{SavedQueueEntry, SavedSession, load_session, remove_session, save_session};
 use crate::core::stream::youtube::{
     ResolveRequest, ResolveResponse, StreamRequest, StreamResult, find_js_runtime, find_yt_dlp,
-    spawn_resolver, spawn_stream_worker,
+    spawn_prefetch_pool, spawn_resolver_cancellable, spawn_stream_worker,
 };
 use crate::core::types::{
     AudioCommand, AudioEvent, OutputMode, PlaybackSnapshot, PlayerView, RadioStation, RequestId,
@@ -35,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 pub struct PendingDevice {
@@ -45,6 +49,16 @@ pub struct PendingDevice {
     #[cfg(windows)]
     pub mode: OutputMode,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepTimer {
+    Off,
+    EndOfTrack,
+    Until(Instant),
+}
+
+const CROSSFADE_STEPS: [u8; 6] = [0, 2, 4, 6, 8, 10];
+const SLEEP_STEPS_MINS: [u64; 4] = [15, 30, 45, 60];
 
 #[cfg(test)]
 #[derive(Default)]
@@ -74,7 +88,7 @@ pub struct App {
     pub loaded_lyrics_track: Option<TrackId>,
     pub lyrics_scroll: usize,
     pub view_mode: PlayerView,
-    tab_views: [PlayerView; 3],
+    tab_views: [PlayerView; 4],
     pub zen_hands: bool,
 
     pub library_rx: Receiver<LibraryEvent>,
@@ -92,6 +106,9 @@ pub struct App {
     pub list_scroll: usize,
 
     pub queue: QueueState,
+    pub queue_selected: usize,
+    pub queue_scroll: usize,
+    queue_search: TextField,
     transport: Transport,
     pub ytm: YtmState,
     catalog_tx: Sender<CatalogRequest>,
@@ -99,13 +116,17 @@ pub struct App {
     resolve_tx: Sender<ResolveRequest>,
     prefetch_tx: Sender<ResolveRequest>,
     resolve_rx: Receiver<ResolveResponse>,
+    resolve_gen: Arc<AtomicU64>,
     pending_stream_meta: Option<TrackMeta>,
+    pre_mute_volume: f32,
 
     pub active_tab: SourceTab,
     radio_search: TextField,
     pub search_focused: bool,
     pub show_help: bool,
     pub show_settings: bool,
+    pub show_eq: bool,
+    pub eq_band: usize,
     pub show_folder_picker: bool,
     pub folder_input: TextField,
     pub folder_presets: Vec<(String, PathBuf)>,
@@ -126,6 +147,16 @@ pub struct App {
     pub status_msg: Option<(String, Instant)>,
     pub hitboxes: HitboxRegistry,
     pub should_quit: bool,
+
+    pub discord: DiscordRpc,
+    pub media_controls: MediaControls,
+    pub sleep_timer: SleepTimer,
+    pub ytm_liked_ids: HashSet<String>,
+    persist_session: bool,
+    last_session_save: Instant,
+    last_discord_sync: Instant,
+    last_discord_key: Option<(String, String, bool, u64)>,
+    last_media_key: Option<(String, String, bool, bool)>,
 
     next_req_id: RequestId,
     #[cfg(test)]
@@ -160,8 +191,32 @@ impl App {
         app.local.cache_path = Some(library_cache_path());
         app.start_library_scan();
         app.restore_ytm_account();
+        if app.config.eq_enabled {
+            let _ = app.audio.cmd_tx.send(AudioCommand::SetEq {
+                enabled: true,
+                gains_db: app.config.eq_gains_db,
+            });
+        }
+        if app.config.normalize_volume {
+            let _ = app.audio.cmd_tx.send(AudioCommand::SetNormalize(true));
+        }
+        if app.config.crossfade_secs > 0 {
+            let _ = app
+                .audio
+                .cmd_tx
+                .send(AudioCommand::SetCrossfadeSecs(app.config.crossfade_secs));
+        }
+        app.discord = DiscordRpc::start(
+            app.config.discord_rpc,
+            app.config.discord_client_id.clone(),
+        );
+        app.media_controls = MediaControls::start();
         if persist_roots {
             app.persist_library_roots();
+        }
+        if cli_paths.is_empty() {
+            app.persist_session = true;
+            app.restore_playback_session();
         }
         Ok(app)
     }
@@ -172,9 +227,19 @@ impl App {
         let (lyrics_req_tx, lyrics_res_rx) = spawn_lyrics_worker();
         let (stream_req_tx, stream_res_rx) = spawn_stream_worker();
         let (catalog_tx, catalog_rx) = crate::core::ytm::worker::spawn();
-        let (resolve_results, resolve_rx) = crossbeam_channel::bounded(16);
-        let resolve_tx = spawn_resolver("ytm-resolve", resolve_results.clone());
-        let prefetch_tx = spawn_resolver("ytm-prefetch", resolve_results);
+        let resolve_gen = Arc::new(AtomicU64::new(0));
+        let (resolve_results, resolve_rx) = crossbeam_channel::bounded(32);
+        let resolve_tx = spawn_resolver_cancellable(
+            "ytm-resolve",
+            resolve_results.clone(),
+            Arc::clone(&resolve_gen),
+        );
+        let prefetch_tx = spawn_prefetch_pool(resolve_results, 2);
+        let pre_mute_volume = if config.volume > 0.0 {
+            config.volume
+        } else {
+            0.8
+        };
         Self {
             saved_config: config.clone(),
             zen_hands: config.zen_hands,
@@ -194,7 +259,7 @@ impl App {
             loaded_lyrics_track: None,
             lyrics_scroll: 0,
             view_mode: PlayerView::Split,
-            tab_views: [PlayerView::Split; 3],
+            tab_views: [PlayerView::Split; 4],
             library_rx: crossbeam_channel::never(),
             scan_cancel: Arc::new(AtomicBool::new(false)),
             scanning: false,
@@ -208,6 +273,9 @@ impl App {
             selected_idx: 0,
             list_scroll: 0,
             queue: QueueState::default(),
+            queue_selected: 0,
+            queue_scroll: 0,
+            queue_search: TextField::default(),
             transport: Transport::default(),
             ytm: YtmState::default(),
             catalog_tx,
@@ -215,12 +283,16 @@ impl App {
             resolve_tx,
             prefetch_tx,
             resolve_rx,
+            resolve_gen,
             pending_stream_meta: None,
+            pre_mute_volume,
             active_tab: SourceTab::Local,
             radio_search: TextField::default(),
             search_focused: false,
             show_help: false,
             show_settings: false,
+            show_eq: false,
+            eq_band: 0,
             show_folder_picker: false,
             folder_input: TextField::default(),
             folder_presets: Vec::new(),
@@ -239,6 +311,15 @@ impl App {
             status_msg: None,
             hitboxes: HitboxRegistry::default(),
             should_quit: false,
+            discord: DiscordRpc::disabled(),
+            media_controls: MediaControls::disabled(),
+            sleep_timer: SleepTimer::Off,
+            ytm_liked_ids: HashSet::new(),
+            persist_session: false,
+            last_session_save: Instant::now(),
+            last_discord_sync: Instant::now(),
+            last_discord_key: None,
+            last_media_key: None,
             next_req_id: 1,
             #[cfg(test)]
             test_config: ConfigTestTarget::Normal,
@@ -508,6 +589,53 @@ impl App {
         self.analyzer.update(dt_secs, is_playing);
 
         self.drain_library_events();
+        let mut media_actions = Vec::new();
+        while let Some(action) = self.media_controls.try_recv() {
+            media_actions.push(action);
+        }
+        for action in media_actions {
+            match action {
+                MediaKeyAction::Play => match self.snapshot.state {
+                    TransportState::Paused => {
+                        let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(false));
+                    }
+                    TransportState::Stopped => self.play_or_restart_queue(),
+                    _ => {}
+                },
+                MediaKeyAction::Pause => {
+                    if self.snapshot.state == TransportState::Playing {
+                        let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
+                    }
+                }
+                MediaKeyAction::Next => self.next_track(),
+                MediaKeyAction::Previous => self.prev_track(),
+                MediaKeyAction::Stop => {
+                    if self.snapshot.state == TransportState::Playing {
+                        let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
+                    }
+                }
+            }
+        }
+        if let SleepTimer::Until(deadline) = self.sleep_timer
+            && Instant::now() >= deadline
+        {
+            self.sleep_timer = SleepTimer::Off;
+            if matches!(
+                self.snapshot.state,
+                TransportState::Playing | TransportState::Buffering
+            ) {
+                let _ = self.audio.cmd_tx.send(AudioCommand::SetPaused(true));
+            }
+            self.set_status("Таймер сна: воспроизведение на паузе");
+        }
+        self.sync_discord_presence();
+        self.sync_media_controls();
+        if self.persist_session
+            && self.last_session_save.elapsed() >= std::time::Duration::from_secs(15)
+        {
+            self.last_session_save = Instant::now();
+            self.save_playback_session();
+        }
     }
 
     fn drain_library_events(&mut self) {
@@ -569,14 +697,47 @@ impl App {
         self.seek_to_ms(target);
     }
 
-    pub fn adjust_volume(&mut self, delta: f32) {
-        let next = (self.config.volume + delta).clamp(0.0, 1.0);
-        self.config.volume = (next * 100.0).round() / 100.0;
+    pub fn set_volume_live(&mut self, value: f32, persist: bool) {
+        let rounded = (value.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if rounded > 0.0 {
+            self.pre_mute_volume = rounded;
+        }
+        self.config.volume = rounded;
         let _ = self
             .audio
             .cmd_tx
             .send(AudioCommand::SetVolume(self.config.volume));
-        self.persist_config();
+        if persist {
+            self.persist_config();
+        }
+    }
+
+    pub fn set_volume(&mut self, value: f32) {
+        self.set_volume_live(value, true);
+    }
+
+    pub fn commit_volume(&mut self) {
+        if (self.config.volume - self.saved_config.volume).abs() > f32::EPSILON {
+            self.persist_config();
+        }
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32) {
+        self.set_volume(self.config.volume + delta);
+    }
+
+    pub fn toggle_mute(&mut self) {
+        if self.config.volume > 0.0 {
+            self.pre_mute_volume = self.config.volume;
+            self.set_volume(0.0);
+        } else {
+            let restore = if self.pre_mute_volume > 0.0 {
+                self.pre_mute_volume
+            } else {
+                0.8
+            };
+            self.set_volume(restore);
+        }
     }
 
     pub fn cycle_cover_mode(&mut self) {
@@ -618,6 +779,9 @@ impl App {
         }
         self.view_mode = self.view_mode.next();
         self.hitboxes.invalidate();
+        if self.view_mode == PlayerView::SideQueue {
+            self.sync_queue_selection_to_current();
+        }
         if let Some(layout) = self.view_mode.zen_layout() {
             self.config.zen_layout = layout;
             self.persist_config();
@@ -633,6 +797,7 @@ impl App {
 
     pub fn has_modal(&self) -> bool {
         self.show_settings
+            || self.show_eq
             || self.show_folder_picker
             || self.show_help
             || self.ytm.account.dialog.is_some()
@@ -712,6 +877,7 @@ impl App {
             SourceTab::Local => self.local.search(),
             SourceTab::YouTube => &self.ytm.search,
             SourceTab::Radio => &self.radio_search,
+            SourceTab::Queue => &self.queue_search,
         }
     }
 
@@ -720,6 +886,7 @@ impl App {
             SourceTab::Local => self.local.search_mut(),
             SourceTab::YouTube => &mut self.ytm.search,
             SourceTab::Radio => &mut self.radio_search,
+            SourceTab::Queue => &mut self.queue_search,
         }
     }
 
@@ -730,6 +897,10 @@ impl App {
         self.view_mode = self.tab_views[tab as usize];
         self.active_tab = tab;
         self.search_focused = false;
+        if tab == SourceTab::Queue && self.queue_search.as_str().is_empty() {
+            let max_idx = self.queue.len().saturating_sub(1);
+            self.queue_selected = self.queue.current_index().unwrap_or(0).min(max_idx);
+        }
         if tab == SourceTab::YouTube {
             if previous_tab == tab {
                 self.ytm.expanded = false;
@@ -757,6 +928,141 @@ impl App {
                     .stream_req_tx
                     .try_send(StreamRequest::RadioSearch { query: q });
             }
+            SourceTab::Queue => self.play_current_tab_selection(),
+        }
+    }
+
+    pub fn queue_entry_display(&self, entry: &QueueEntry) -> (String, String, Option<u64>) {
+        match &entry.source {
+            QueueSource::Local => self.local_track(entry.track_id).map_or_else(
+                || ("Локальный трек".to_owned(), String::new(), None),
+                |t| {
+                    (
+                        format!("{} — {}", t.artist, t.title),
+                        t.quality_badge(),
+                        t.duration_ms,
+                    )
+                },
+            ),
+            QueueSource::Ytm(item) => (
+                format!("{} — {}", item.artist, item.title),
+                "YTM".to_owned(),
+                item.duration_ms,
+            ),
+            QueueSource::Radio(meta) => (
+                meta.title.clone(),
+                meta.codec.to_ascii_uppercase(),
+                None,
+            ),
+        }
+    }
+
+    pub fn queue_entry_parts(
+        &self,
+        idx: usize,
+        entry: &QueueEntry,
+    ) -> (String, String, String, Option<u64>) {
+        let (artist, title, badge, mut duration_ms) = match &entry.source {
+            QueueSource::Local => self.local_track(entry.track_id).map_or_else(
+                || (String::new(), "Локальный трек".to_owned(), String::new(), None),
+                |t| {
+                    (
+                        t.artist.clone(),
+                        t.title.clone(),
+                        t.quality_badge(),
+                        t.duration_ms,
+                    )
+                },
+            ),
+            QueueSource::Ytm(item) => (
+                item.artist.clone(),
+                item.title.clone(),
+                String::new(),
+                item.duration_ms,
+            ),
+            QueueSource::Radio(meta) => (
+                String::new(),
+                meta.title.clone(),
+                meta.codec.to_ascii_uppercase(),
+                None,
+            ),
+        };
+        if duration_ms.is_none() && self.queue.current_index() == Some(idx) {
+            duration_ms = self.snapshot.duration_ms;
+        }
+        (artist, title, badge, duration_ms)
+    }
+
+    pub fn queue_filtered_indices(&self) -> Vec<usize> {
+        let q = self.queue_search.as_str().trim().to_ascii_lowercase();
+        self.queue
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                if q.is_empty() {
+                    return true;
+                }
+                let (label, _, _) = self.queue_entry_display(entry);
+                label.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn is_queue_active(&self) -> bool {
+        (self.active_tab == SourceTab::Queue && self.view_mode == PlayerView::Split)
+            || self.view_mode == PlayerView::SideQueue
+    }
+
+    pub fn sync_queue_selection_to_current(&mut self) {
+        if self.view_mode == PlayerView::SideQueue || self.queue_search.as_str().is_empty() {
+            let max_idx = self.queue.len().saturating_sub(1);
+            self.queue_selected = self.queue.current_index().unwrap_or(0).min(max_idx);
+        }
+    }
+
+    pub fn move_queue_selection(&mut self, delta: isize) {
+        let len = if self.view_mode == PlayerView::SideQueue {
+            self.queue.len()
+        } else {
+            self.queue_filtered_indices().len()
+        };
+        if len == 0 {
+            self.queue_selected = 0;
+        } else {
+            let max_i = len - 1;
+            self.queue_selected =
+                (self.queue_selected as isize + delta).clamp(0, max_i as isize) as usize;
+        }
+    }
+
+    pub fn click_queue_row(&mut self, row: usize) {
+        let idx = self.queue_scroll + row;
+        if self.view_mode == PlayerView::SideQueue {
+            if idx < self.queue.len() {
+                self.queue_selected = idx;
+                self.play_queue_index(idx);
+            }
+        } else {
+            let filtered = self.queue_filtered_indices();
+            if let Some(&pos) = filtered.get(idx) {
+                self.queue_selected = idx;
+                self.play_queue_index(pos);
+            }
+        }
+    }
+
+    pub fn play_selected_queue_item(&mut self) {
+        if self.view_mode == PlayerView::SideQueue {
+            if self.queue_selected < self.queue.len() {
+                self.play_queue_index(self.queue_selected);
+            }
+        } else {
+            let filtered = self.queue_filtered_indices();
+            if let Some(&pos) = filtered.get(self.queue_selected) {
+                self.play_queue_index(pos);
+            }
         }
     }
 
@@ -764,6 +1070,12 @@ impl App {
         match self.active_tab {
             SourceTab::Local => self.play_selected(),
             SourceTab::YouTube => self.ytm_activate(),
+            SourceTab::Queue => {
+                let filtered = self.queue_filtered_indices();
+                if let Some(&pos) = filtered.get(self.queue_selected) {
+                    self.play_queue_index(pos);
+                }
+            }
             SourceTab::Radio => {
                 if let Some(st) = self.radio_stations.get(self.radio_selected).cloned() {
                     let tid = hash_str(&format!("radio:{}", st.uuid));
@@ -989,6 +1301,16 @@ impl App {
                         (self.radio_selected as isize + delta).clamp(0, max_i as isize) as usize;
                 }
             }
+            SourceTab::Queue => {
+                let len = self.queue_filtered_indices().len();
+                if len == 0 {
+                    self.queue_selected = 0;
+                } else {
+                    let max_i = len - 1;
+                    self.queue_selected =
+                        (self.queue_selected as isize + delta).clamp(0, max_i as isize) as usize;
+                }
+            }
         }
     }
 
@@ -1009,6 +1331,14 @@ impl App {
                     self.play_current_tab_selection();
                 }
             }
+            SourceTab::Queue => {
+                let filtered = self.queue_filtered_indices();
+                let idx = self.queue_scroll + row;
+                if let Some(&pos) = filtered.get(idx) {
+                    self.queue_selected = idx;
+                    self.play_queue_index(pos);
+                }
+            }
         }
     }
 
@@ -1017,8 +1347,482 @@ impl App {
         self.persist_config();
     }
 
+    pub fn open_eq(&mut self) {
+        self.eq_band = self.eq_band.min(EQ_BANDS - 1);
+        self.show_eq = true;
+        self.hitboxes.invalidate();
+    }
+
+    pub fn close_eq(&mut self) {
+        self.show_eq = false;
+        self.hitboxes.invalidate();
+    }
+
+    pub fn set_eq_live(&mut self, enabled: bool, gains_db: [i8; EQ_BANDS], persist: bool) {
+        let clamped = gains_db.map(|g| g.clamp(EQ_MIN_DB, EQ_MAX_DB));
+        self.config.eq_enabled = enabled;
+        self.config.eq_gains_db = clamped;
+        let _ = self.audio.cmd_tx.send(AudioCommand::SetEq {
+            enabled,
+            gains_db: clamped,
+        });
+        if persist {
+            self.persist_config();
+        }
+    }
+
+    pub fn set_eq(&mut self, enabled: bool, gains_db: [i8; EQ_BANDS]) {
+        self.set_eq_live(enabled, gains_db, true);
+    }
+
+    pub fn commit_eq(&mut self) {
+        if self.config.eq_enabled != self.saved_config.eq_enabled
+            || self.config.eq_gains_db != self.saved_config.eq_gains_db
+        {
+            self.persist_config();
+        }
+    }
+
+    pub fn set_eq_band_live(&mut self, band: usize, gain_db: i8, persist: bool) {
+        if band >= EQ_BANDS {
+            return;
+        }
+        let mut gains = self.config.eq_gains_db;
+        gains[band] = gain_db.clamp(EQ_MIN_DB, EQ_MAX_DB);
+        self.set_eq_live(true, gains, persist);
+    }
+
+    pub fn apply_eq_preset(&mut self, preset: EqPreset) {
+        self.set_eq(preset != EqPreset::Off, preset.gains());
+    }
+
+    pub fn toggle_eq_enabled(&mut self) {
+        self.set_eq(!self.config.eq_enabled, self.config.eq_gains_db);
+    }
+
+    pub fn reset_eq_all(&mut self) {
+        self.set_eq(false, [0; EQ_BANDS]);
+    }
+
+    pub fn cycle_eq_preset(&mut self, delta: isize) {
+        let (enabled, gains) =
+            EqPreset::cycle(self.config.eq_enabled, self.config.eq_gains_db, delta);
+        self.set_eq(enabled, gains);
+    }
+
+    pub fn adjust_eq_band(&mut self, band: usize, delta: i8) {
+        if band >= EQ_BANDS {
+            return;
+        }
+        let mut gains = self.config.eq_gains_db;
+        gains[band] = gains[band].saturating_add(delta).clamp(EQ_MIN_DB, EQ_MAX_DB);
+        self.set_eq(true, gains);
+    }
+
+    pub fn reset_eq_band(&mut self, band: usize) {
+        if band >= EQ_BANDS {
+            return;
+        }
+        let mut gains = self.config.eq_gains_db;
+        gains[band] = 0;
+        let enabled = self.config.eq_enabled && gains.iter().any(|&g| g != 0);
+        self.set_eq(enabled, gains);
+    }
+
+    pub fn toggle_discord_rpc(&mut self) {
+        self.config.discord_rpc = !self.config.discord_rpc;
+        self.discord.configure(
+            self.config.discord_rpc,
+            self.config.discord_client_id.clone(),
+        );
+        self.last_discord_key = None;
+        self.persist_config();
+    }
+
+    pub fn toggle_normalize_volume(&mut self) {
+        self.config.normalize_volume = !self.config.normalize_volume;
+        let _ = self
+            .audio
+            .cmd_tx
+            .send(AudioCommand::SetNormalize(self.config.normalize_volume));
+        self.persist_config();
+    }
+
+    pub fn cycle_crossfade(&mut self, delta: isize) {
+        let idx = CROSSFADE_STEPS
+            .iter()
+            .position(|&s| s == self.config.crossfade_secs)
+            .unwrap_or(0);
+        let len = CROSSFADE_STEPS.len() as isize;
+        let next = (idx as isize + delta).rem_euclid(len) as usize;
+        self.config.crossfade_secs = CROSSFADE_STEPS[next];
+        let _ = self
+            .audio
+            .cmd_tx
+            .send(AudioCommand::SetCrossfadeSecs(self.config.crossfade_secs));
+        self.persist_config();
+        self.prime_next_track();
+    }
+
+    pub fn cycle_sleep_timer(&mut self) {
+        self.cycle_sleep_timer_dir(1);
+    }
+
+    pub fn cycle_sleep_timer_dir(&mut self, delta: isize) {
+        let now = Instant::now();
+        let cur_idx: isize = match self.sleep_timer {
+            SleepTimer::Off => 0,
+            SleepTimer::EndOfTrack => (SLEEP_STEPS_MINS.len() + 1) as isize,
+            SleepTimer::Until(deadline) => {
+                let rem_mins = deadline.saturating_duration_since(now).as_secs().div_ceil(60);
+                SLEEP_STEPS_MINS
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| m.abs_diff(rem_mins))
+                    .map_or(1, |(i, _)| i as isize + 1)
+            }
+        };
+        let total = (SLEEP_STEPS_MINS.len() + 2) as isize;
+        let next_idx = (cur_idx + delta).rem_euclid(total) as usize;
+        self.sleep_timer = if next_idx == 0 {
+            SleepTimer::Off
+        } else if next_idx == SLEEP_STEPS_MINS.len() + 1 {
+            self.revoke_prime();
+            SleepTimer::EndOfTrack
+        } else {
+            let mins = SLEEP_STEPS_MINS[next_idx - 1];
+            SleepTimer::Until(now + std::time::Duration::from_secs(mins * 60))
+        };
+        self.prime_next_track();
+        let label = self.sleep_timer_label();
+        self.set_status(format!("Таймер сна: {label}"));
+    }
+
+    pub fn sleep_timer_label(&self) -> String {
+        match self.sleep_timer {
+            SleepTimer::Off => "Выкл".into(),
+            SleepTimer::EndOfTrack => "Конец трека".into(),
+            SleepTimer::Until(deadline) => {
+                let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let mins = secs / 60;
+                let rem_s = secs % 60;
+                format!("{mins}:{rem_s:02}")
+            }
+        }
+    }
+
+    pub fn sleep_timer_badge(&self) -> Option<String> {
+        match self.sleep_timer {
+            SleepTimer::Off => None,
+            SleepTimer::EndOfTrack => Some("☾ трек".into()),
+            SleepTimer::Until(_) => Some(format!("☾ {}", self.sleep_timer_label())),
+        }
+    }
+
+    pub fn clear_audio_cache(&mut self) {
+        match crate::core::stream::audio_cache::clear() {
+            Ok(removed) => self.set_status(format!("Кэш аудио очищен (удалено файлов: {removed})")),
+            Err(err) => self.set_status(format!("Не удалось очистить кэш аудио: {err}")),
+        }
+    }
+
+    fn build_saved_session(&self) -> Option<SavedSession> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let current_orig = self.queue.current_index();
+        let mut entries = Vec::with_capacity(self.queue.len());
+        let mut mapped_current = None;
+        for (idx, entry) in self.queue.entries().iter().enumerate() {
+            let saved = match &entry.source {
+                QueueSource::Ytm(item) => Some(SavedQueueEntry::Ytm(item.clone())),
+                QueueSource::Local => self.local_track(entry.track_id).and_then(|t| {
+                    if let TrackSource::Local(path) = &t.source {
+                        Some(SavedQueueEntry::Local(path.clone()))
+                    } else {
+                        None
+                    }
+                }),
+                QueueSource::Radio(meta) => {
+                    if let TrackSource::LiveStream {
+                        url,
+                        station_name,
+                        station_uuid,
+                    } = &meta.source
+                    {
+                        Some(SavedQueueEntry::Radio {
+                            title: station_name.clone(),
+                            url: url.clone(),
+                            codec: meta.codec.clone(),
+                            station_uuid: station_uuid.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(saved) = saved {
+                if current_orig == Some(idx) {
+                    mapped_current = Some(entries.len());
+                }
+                entries.push(saved);
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some(SavedSession::new(
+            entries,
+            mapped_current.or(Some(0)),
+            self.snapshot.position_ms,
+            self.queue.is_mix,
+            self.queue.auto_extend,
+            self.active_tab,
+        ))
+    }
+
+    pub fn save_playback_session(&mut self) {
+        if !self.persist_session {
+            return;
+        }
+        let path = session_path();
+        match self.build_saved_session() {
+            Some(saved) => {
+                let _ = save_session(&path, &saved);
+            }
+            None => remove_session(&path),
+        }
+    }
+
+    fn restore_playback_session(&mut self) {
+        let Some(saved) = load_session(&session_path()) else {
+            return;
+        };
+        let empty_cache = HashMap::new();
+        let mut restored = Vec::with_capacity(saved.entries.len());
+        let mut start_idx = 0usize;
+        for (orig_idx, entry) in saved.entries.into_iter().enumerate() {
+            let mapped = match entry {
+                SavedQueueEntry::Ytm(item) => {
+                    let id = ytm_track_id(&item.id);
+                    Some((id, QueueSource::Ytm(item)))
+                }
+                SavedQueueEntry::Local(path) => inspect_file(&path, &empty_cache).map(|meta| {
+                    let id = stable_track_id(&path);
+                    self.tracks_by_id.insert(id, meta);
+                    (id, QueueSource::Local)
+                }),
+                SavedQueueEntry::Radio {
+                    title,
+                    url,
+                    codec,
+                    station_uuid,
+                } => {
+                    let id = hash_str(&url);
+                    let meta = TrackMeta {
+                        id,
+                        source: TrackSource::LiveStream {
+                            url,
+                            station_name: title.clone(),
+                            station_uuid,
+                        },
+                        file_name: title.clone(),
+                        title,
+                        artist: "Радио".into(),
+                        album: "Прямой эфир".into(),
+                        album_artist: None,
+                        track_number: None,
+                        disc_number: None,
+                        duration_ms: None,
+                        container: codec.clone(),
+                        codec,
+                        sample_rate: None,
+                        channels: None,
+                        bit_depth: None,
+                        bitrate_kbps: None,
+                        file_size: 0,
+                        mtime_secs: 0,
+                        first_seen_secs: 0,
+                        search_haystack: String::new(),
+                    };
+                    Some((id, QueueSource::Radio(Box::new(meta))))
+                }
+            };
+            if let Some(pair) = mapped {
+                if saved.current_index == Some(orig_idx) {
+                    start_idx = restored.len();
+                }
+                restored.push(pair);
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        self.active_tab = saved.active_tab;
+        if self.active_tab == SourceTab::YouTube {
+            self.start_ytm_browser();
+        }
+        if !matches!(restored[start_idx].1, QueueSource::Local) {
+            self.show_folder_picker = false;
+        }
+        self.restore_queue_paused(
+            restored,
+            start_idx,
+            saved.position_ms,
+            saved.is_mix,
+            saved.auto_extend,
+        );
+        self.sync_queue_selection_to_current();
+        self.set_status("Сессия и очередь восстановлены · нажми Space");
+    }
+
+    fn sync_discord_presence(&mut self) {
+        if self.last_discord_sync.elapsed() < std::time::Duration::from_millis(500) {
+            return;
+        }
+        self.last_discord_sync = Instant::now();
+        if !self.config.discord_rpc {
+            if self.last_discord_key.take().is_some() {
+                self.discord.update(None);
+            }
+            return;
+        }
+
+        let playing = self.snapshot.state == TransportState::Playing;
+        let info = if self.snapshot.state == TransportState::Stopped {
+            None
+        } else if let Some(meta) = self.current_track() {
+            let cover_url = match &meta.source {
+                TrackSource::HttpVod { cover_url, .. } => cover_url.clone(),
+                _ => None,
+            }
+            .or_else(|| {
+                self.queue
+                    .current_index()
+                    .and_then(|pos| self.queue.entry(pos))
+                    .and_then(|entry| match &entry.source {
+                        QueueSource::Ytm(item) => item.thumbnail.clone(),
+                        _ => None,
+                    })
+            });
+            Some((
+                meta.title.clone(),
+                meta.artist.clone(),
+                meta.album.clone(),
+                cover_url,
+                meta.duration_ms.or(self.snapshot.duration_ms),
+            ))
+        } else if let Some(pos) = self.queue.current_index()
+            && let Some(entry) = self.queue.entry(pos)
+        {
+            let (artist, title, _, dur) = self.queue_entry_parts(pos, entry);
+            let cover_url = match &entry.source {
+                QueueSource::Ytm(item) => item.thumbnail.clone(),
+                _ => None,
+            };
+            Some((title, artist, String::new(), cover_url, dur))
+        } else {
+            None
+        };
+
+        let Some((title, artist, album, cover_url, dur_ms)) = info else {
+            if self.last_discord_key.take().is_some() {
+                self.discord.update(None);
+            }
+            return;
+        };
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let pos_secs = self.snapshot.position_ms / 1000;
+        let start_unix = now_unix.saturating_sub(pos_secs);
+        let end_unix = dur_ms
+            .filter(|&d| d > self.snapshot.position_ms)
+            .map(|d| now_unix + (d - self.snapshot.position_ms) / 1000);
+
+        let unchanged = self.last_discord_key.as_ref().is_some_and(
+            |(prev_title, prev_artist, prev_playing, prev_start)| {
+                prev_title == &title
+                    && prev_artist == &artist
+                    && *prev_playing == playing
+                    && prev_start.abs_diff(start_unix) <= 2
+            },
+        );
+        if unchanged {
+            return;
+        }
+        self.last_discord_key = Some((title.clone(), artist.clone(), playing, start_unix));
+        self.discord.update(Some(DiscordActivity {
+            title,
+            artist,
+            album,
+            cover_url,
+            playing,
+            start_unix: playing.then_some(start_unix),
+            end_unix: playing.then_some(end_unix).flatten(),
+        }));
+    }
+
+    fn sync_media_controls(&mut self) {
+        let stopped = self.snapshot.state == TransportState::Stopped;
+        let playing = self.snapshot.state == TransportState::Playing;
+        let (title, artist, album, cover_url) = if stopped {
+            (String::new(), String::new(), String::new(), None)
+        } else if let Some(meta) = self.current_track() {
+            let cover_url = match &meta.source {
+                TrackSource::HttpVod { cover_url, .. } => cover_url.clone(),
+                _ => None,
+            }
+            .or_else(|| {
+                self.queue
+                    .current_index()
+                    .and_then(|pos| self.queue.entry(pos))
+                    .and_then(|entry| match &entry.source {
+                        QueueSource::Ytm(item) => item.thumbnail.clone(),
+                        _ => None,
+                    })
+            });
+            (
+                meta.title.clone(),
+                meta.artist.clone(),
+                meta.album.clone(),
+                cover_url,
+            )
+        } else if let Some(pos) = self.queue.current_index()
+            && let Some(entry) = self.queue.entry(pos)
+        {
+            let (artist, title, _, _) = self.queue_entry_parts(pos, entry);
+            let cover_url = match &entry.source {
+                QueueSource::Ytm(item) => item.thumbnail.clone(),
+                _ => None,
+            };
+            (title, artist, String::new(), cover_url)
+        } else {
+            return;
+        };
+
+        let key = (title.clone(), artist.clone(), playing, stopped);
+        if self.last_media_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_media_key = Some(key);
+        self.media_controls.update(MediaMetadata {
+            title,
+            artist,
+            album,
+            cover_url,
+            playing,
+            stopped,
+        });
+    }
+
     pub fn shutdown(&mut self) -> Option<&str> {
         self.scan_cancel.store(true, Ordering::Relaxed);
+        self.save_playback_session();
+        self.discord.shutdown();
+        self.media_controls.shutdown();
         self.persist_config();
         self.audio.shutdown();
         self.config_save_error.as_deref()

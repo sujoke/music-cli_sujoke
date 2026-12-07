@@ -554,8 +554,23 @@ impl App {
                     self.ytm.account.uncertain.retain(|(old, _)| old != &action);
                     let message = match result {
                         EditResult::Confirmed => {
+                            if let Mutation::Rate {
+                                ref video_id,
+                                liked,
+                            } = action
+                            {
+                                if liked {
+                                    self.ytm_liked_ids.insert(video_id.clone());
+                                } else {
+                                    self.ytm_liked_ids.remove(video_id);
+                                }
+                            }
                             self.refresh_ytm_after_edit(&action);
-                            "Изменение подтверждено"
+                            match action {
+                                Mutation::Rate { liked: true, .. } => "Добавлено в любимые ♥",
+                                Mutation::Rate { liked: false, .. } => "Лайк снят",
+                                _ => "Изменение подтверждено",
+                            }
                         }
                         EditResult::Uncertain(before) => {
                             self.ytm.account.uncertain.push((action, before));
@@ -572,6 +587,65 @@ impl App {
             }
             self.hitboxes.invalidate();
         }
+    }
+
+    pub fn current_ytm_video_id(&self) -> Option<String> {
+        if let Some(entry) = self.queue.current()
+            && let crate::core::queue::QueueSource::Ytm(item) = &entry.source
+        {
+            return Some(item.id.clone());
+        }
+        if self.showing_ytm()
+            && let Some(YtmItem::Track { video_id, .. }) = self.ytm.selected()
+        {
+            return Some(video_id.clone());
+        }
+        None
+    }
+
+    pub fn is_current_ytm_liked(&self) -> bool {
+        self.current_ytm_video_id()
+            .is_some_and(|id| self.ytm_liked_ids.contains(&id))
+    }
+
+    pub fn toggle_like_current_ytm(&mut self) {
+        let Some(video_id) = self.current_ytm_video_id() else {
+            self.set_status("Лайки доступны для треков YouTube Music");
+            return;
+        };
+        if !self.ytm.account.session.writable() {
+            self.set_status("Войди в аккаунт YouTube Music в настройках (o)");
+            return;
+        }
+        if self.ytm.account.pending() {
+            return;
+        }
+        let liked = !self.ytm_liked_ids.contains(&video_id);
+        self.start_ytm_edit(Mutation::Rate { video_id, liked });
+        self.set_status(if liked {
+            "Ставлю лайк…"
+        } else {
+            "Снимаю лайк…"
+        });
+    }
+
+    pub fn add_current_ytm_to_playlist(&mut self) {
+        let Some(video_id) = self.current_ytm_video_id() else {
+            self.set_status("Добавление в плейлист доступно для треков YouTube Music");
+            return;
+        };
+        if !self.ytm.account.session.writable() {
+            self.set_status("Войди в аккаунт YouTube Music в настройках (o)");
+            return;
+        }
+        if self.ytm.account.pending() {
+            return;
+        }
+        let session = self.ytm.account.session.clone();
+        self.start_ytm_account_job(move |agent, tx| {
+            let lists = session.playlists(&agent);
+            let _ = tx.send(AccountEvent::Lists(video_id, lists));
+        });
     }
 }
 

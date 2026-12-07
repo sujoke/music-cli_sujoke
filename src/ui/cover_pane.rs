@@ -1,5 +1,6 @@
 use crate::app::App;
 use crate::core::art::Rgb;
+use crate::core::audio::eq::EqPreset;
 use crate::core::fft::NUM_BANDS;
 use crate::core::types::{CoverMode, VisualizerMode};
 use crate::ui::art_widget::{AsciiFrameWidget, FullscreenTowersWidget, lerp_rgb};
@@ -253,6 +254,14 @@ pub fn mode_buttons(app: &App, view: String) -> Vec<(String, HitAction)> {
             format!("e:{}", app.config.visualizer_mode.label()),
             HitAction::Visualizer,
         ),
+        (
+            if app.config.eq_enabled {
+                format!("x:{}", EqPreset::display_name(true, app.config.eq_gains_db))
+            } else {
+                "x:EQ".into()
+            },
+            HitAction::OpenEq,
+        ),
     ];
     if app.view_mode.is_centered_zen() {
         buttons.push(("h:руки".into(), HitAction::ToggleZenHands));
@@ -279,17 +288,18 @@ pub fn draw_mode_bar(
     buttons: &[(String, HitAction)],
 ) {
     if area.height >= 2 && mode_bar_height(buttons, area.width) == 2 {
+        let split = buttons.len().div_ceil(2);
         draw_buttons(
             frame,
             app,
             Rect::new(area.x, area.y, area.width, 1),
-            &buttons[..2],
+            &buttons[..split],
         );
         draw_buttons(
             frame,
             app,
             Rect::new(area.x, area.y + 1, area.width, 1),
-            &buttons[2..],
+            &buttons[split..],
         );
     } else {
         draw_buttons(frame, app, area, buttons);
@@ -321,7 +331,9 @@ fn draw_buttons(frame: &mut Frame, app: &mut App, area: Rect, buttons: &[(String
     for (index, ((label, action), width)) in buttons.iter().zip(widths).enumerate() {
         let rect = Rect::new(x, area.y, width, 1).intersection(area);
         if !rect.is_empty() {
-            let style = if *action == HitAction::ToggleZenHands && app.zen_hands {
+            let style = if (*action == HitAction::ToggleZenHands && app.zen_hands)
+                || (*action == HitAction::OpenEq && app.config.eq_enabled)
+            {
                 let (accent, _) = app.cover.accent_rgb();
                 style
                     .fg(Color::Rgb(
@@ -470,6 +482,7 @@ mod tests {
                 PlayerView::Split,
                 PlayerView::CoverLyrics,
                 PlayerView::SideLyrics,
+                PlayerView::SideQueue,
                 PlayerView::CoverOnly,
             ] {
                 app.view_mode = view;

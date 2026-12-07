@@ -1,7 +1,7 @@
 use crate::app::App;
 use crate::core::art::AsciiFrame;
 use crate::core::types::CoverMode;
-use crate::core::ytm::model::{BrowseTarget, YtmItem};
+use crate::core::ytm::model::{BrowseTarget, YtmItem, YtmShelfStatus};
 use crate::core::ytm::thumbnails::{LARGE_SIDE, SMALL_SIDE};
 use crate::ui::art_widget::AsciiFrameWidget;
 use crate::ui::hitboxes::HitAction;
@@ -92,8 +92,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         draw_moods(frame, app, mood_row);
     }
     if let Some(message) = app.ytm.current.status.message() {
+        let display = if matches!(
+            app.ytm.current.status,
+            YtmShelfStatus::Failed(_) | YtmShelfStatus::ChangedSchema
+        ) {
+            std::borrow::Cow::Owned(format!("{message}\n\nEnter — повторить"))
+        } else {
+            std::borrow::Cow::Borrowed(message)
+        };
         frame.render_widget(
-            Paragraph::new(message)
+            Paragraph::new(display)
                 .centered()
                 .style(Style::new().fg(DIM)),
             grid,

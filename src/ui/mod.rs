@@ -1,6 +1,7 @@
 pub mod art_widget;
 mod compact_player;
 pub mod cover_pane;
+pub mod eq_panel;
 pub mod hitboxes;
 pub mod icons;
 pub mod input;
@@ -107,6 +108,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_folder_picker(frame, app, area);
     } else if app.show_settings {
         settings::draw_settings_overlay(frame, app, area);
+    } else if app.show_eq {
+        eq_panel::draw_eq_overlay(frame, app, area);
     } else if app.show_help {
         draw_help_overlay(frame, area, app.active_tab);
     }
@@ -118,6 +121,7 @@ fn draw_source_header(frame: &mut Frame, app: &mut App, area: Rect) {
         (SourceTab::Local, "1 локальные", 0),
         (SourceTab::YouTube, "2 youtube", 14),
         (SourceTab::Radio, "3 радио", 26),
+        (SourceTab::Queue, "4 очередь", 36),
     ];
     for (tab, label, offset) in tabs {
         let rect = Rect::new(
@@ -149,19 +153,36 @@ fn draw_source_header(frame: &mut Frame, app: &mut App, area: Rect) {
         SourceTab::YouTube => app.ytm.current.grid_len().to_string(),
         SourceTab::Radio if app.radio_busy => "Загрузка…".into(),
         SourceTab::Radio => app.radio_stations.len().to_string(),
+        SourceTab::Queue => app.queue.len().to_string(),
     };
     let width = icons::cells(&count);
-    if area.width >= 35_u16.saturating_add(width) {
+    if area.width >= 47_u16.saturating_add(width) {
         let rect = Rect::new(area.right() - width, area.y, width, area.height);
         frame.render_widget(Paragraph::new(count).style(dim), rect);
     }
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_footer(frame: &mut Frame, app: &mut App, area: Rect) {
+    let resolving_status = app
+        .resolving_track_label()
+        .map(|(_, title)| format!("Загрузка потока: {title}…"));
     let status = app
         .config_save_error
         .as_deref()
+        .or(resolving_status.as_deref())
         .or_else(|| app.status_msg.as_ref().map(|(message, _)| message.as_str()));
+    let sleep_badge = app.sleep_timer_badge();
+    let sleep_w = sleep_badge
+        .as_ref()
+        .map_or(0, |b| icons::cells(b).saturating_add(3));
+    let (main_area, sleep_area) = if sleep_w > 0 && area.width > sleep_w + 16 {
+        (
+            Rect::new(area.x, area.y, area.width - sleep_w, 1),
+            Some(Rect::new(area.right() - sleep_w, area.y, sleep_w, 1)),
+        )
+    } else {
+        (area, None)
+    };
     let text = if let Some(msg) = status {
         Line::from(vec![
             Span::styled(
@@ -205,8 +226,10 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(" трек  ", dim),
             Span::styled("tab", key),
             Span::styled(" вид  ", dim),
-            Span::styled("v/g/e", key),
-            Span::styled(" арт  ", dim),
+            Span::styled("x", key),
+            Span::styled(" eq  ", dim),
+            Span::styled("l/t", key),
+            Span::styled(" ♥/сон  ", dim),
             Span::styled("/ .", key),
             Span::styled(" поиск  ", dim),
             Span::styled("o", key),
@@ -218,7 +241,19 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(out_info, dim),
         ])
     };
-    frame.render_widget(Paragraph::new(text), area);
+    frame.render_widget(Paragraph::new(text), main_area);
+    if let (Some(badge), Some(rect)) = (sleep_badge, sleep_area) {
+        let label = format!(" {badge} ");
+        frame.render_widget(
+            Paragraph::new(label).style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            rect,
+        );
+        app.hitboxes.add(rect, HitAction::SleepTimer);
+    }
 }
 
 fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
@@ -238,20 +273,25 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect, tab: SourceTab) {
         if tab == SourceTab::YouTube {
             Line::from("  F1–F4  Главная / Навигатор / Библиотека / Лайки")
         } else {
-            Line::from("  1 / 2 / 3         локальные / youtube / радио")
+            Line::from("  1 / 2 / 3 / 4     локальные / youtube / радио / очередь")
         },
         Line::from("  enter / 2×клик    воспроизвести выбранный трек"),
+        Line::from("  a / shift+a       добавить в очередь / следующим"),
+        Line::from("  del/shift+↑↓/w/c  очередь: убрать / порядок / +волна / очистить"),
         Line::from("  space             пауза / продолжить"),
         Line::from("  ← / →             перемотка −10с / +10с (или клик по полосе)"),
         Line::from("  n / p             следующий / предыдущий трек"),
-        Line::from("  - / +  ([ / ])    громкость −5% / +5%"),
+        Line::from("  - / +  ([ / ])    громкость −5% / +5% (или клик/перетягивание шкалы)"),
+        Line::from("  m                 выкл/вкл звук (во вкладке youtube — радио)"),
         Line::from("  ↑ / ↓  (j / k)    навигация по списку (и колесо мыши)"),
         Line::from("  / или .           поиск (esc — выход)"),
         Line::from("  s / shift+s       сменить сортировку / направление"),
         Line::from("  z / r             перемешивание / повтор"),
-        Line::from("  tab / f           сменить вид плеера (esc — Split)"),
+        Line::from("  tab / f           вид плеера (вкл. Обложка | очередь; esc — Split)"),
         Line::from("  клик по «вид»     сменить вид плеера"),
         Line::from("  v / g / e         обложка · ASCII/Pixel/HD · визуализатор"),
+        Line::from("  x / l / shift+l   эквалайзер · ♥ лайк YTM · в плейлист YTM"),
+        Line::from("  t                 таймер сна (15/30/45/60 мин · конец трека)"),
         Line::from("  h / р              руки в Zen с обложкой по центру"),
         Line::from("  d / b / i         скачать с youtube / ★ радио / установить yt-dlp"),
         #[cfg(windows)]

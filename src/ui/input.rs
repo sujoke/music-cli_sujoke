@@ -120,10 +120,17 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     ),
                     KeyCode::Down | KeyCode::Char('j' | 'J') => settings::move_focus(app, 1, false),
                     KeyCode::Up | KeyCode::Char('k' | 'K') => settings::move_focus(app, -1, false),
+                    KeyCode::Left | KeyCode::Char('-') => settings::adjust(app, -1),
+                    KeyCode::Right | KeyCode::Char('+' | '=') => settings::adjust(app, 1),
                     _ => {}
                 }
             }
         }
+        return;
+    }
+
+    if app.show_eq {
+        crate::ui::eq_panel::handle_key(app, key);
         return;
     }
 
@@ -206,54 +213,100 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Tab | KeyCode::Char('f') | KeyCode::Char('F') => app.cycle_player_view(),
         KeyCode::Char(' ') => app.toggle_pause(),
         KeyCode::Enter => {
-            if app.view_mode == PlayerView::Split {
+            if app.view_mode == PlayerView::SideQueue {
+                app.play_selected_queue_item();
+            } else if app.view_mode == PlayerView::Split {
                 app.play_current_tab_selection();
             }
         }
         KeyCode::Backspace => {
-            if app.view_mode == PlayerView::Split {
+            if app.is_queue_active() {
+                app.remove_selected_queue_item();
+            } else if app.view_mode == PlayerView::Split {
                 match app.active_tab {
                     SourceTab::Local => app.go_up_local(),
                     SourceTab::YouTube => app.ytm_back(),
                     SourceTab::Radio => {}
+                    SourceTab::Queue => app.remove_selected_queue_item(),
                 }
             }
         }
+        KeyCode::Delete if app.is_queue_active() => {
+            app.remove_selected_queue_item();
+        }
         KeyCode::Down | KeyCode::Char('j' | 'J') => {
-            if app.view_mode != PlayerView::Split {
+            if app.is_queue_active() && key.modifiers.contains(KeyModifiers::SHIFT) {
+                app.move_selected_queue_item(1);
+            } else if app.view_mode == PlayerView::SideQueue {
+                app.move_queue_selection(1);
+            } else if app.view_mode != PlayerView::Split {
                 app.scroll_lyrics(1);
             } else {
                 app.move_active_list(1);
             }
         }
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
-            if app.view_mode != PlayerView::Split {
+            if app.is_queue_active() && key.modifiers.contains(KeyModifiers::SHIFT) {
+                app.move_selected_queue_item(-1);
+            } else if app.view_mode == PlayerView::SideQueue {
+                app.move_queue_selection(-1);
+            } else if app.view_mode != PlayerView::Split {
                 app.scroll_lyrics(-1);
             } else {
                 app.move_active_list(-1);
             }
         }
-        KeyCode::PageDown => app.move_active_list(15),
-        KeyCode::PageUp => app.move_active_list(-15),
+        KeyCode::PageDown => {
+            if app.view_mode == PlayerView::SideQueue {
+                app.move_queue_selection(15);
+            } else {
+                app.move_active_list(15);
+            }
+        }
+        KeyCode::PageUp => {
+            if app.view_mode == PlayerView::SideQueue {
+                app.move_queue_selection(-15);
+            } else {
+                app.move_active_list(-15);
+            }
+        }
         KeyCode::Home => {
             app.hitboxes.invalidate();
-            match app.active_tab {
-                SourceTab::Local => app.selected_idx = 0,
-                SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
-                SourceTab::Radio => app.radio_selected = 0,
+            if app.view_mode == PlayerView::SideQueue {
+                app.queue_selected = 0;
+            } else {
+                match app.active_tab {
+                    SourceTab::Local => app.selected_idx = 0,
+                    SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
+                    SourceTab::Radio => app.radio_selected = 0,
+                    SourceTab::Queue => app.queue_selected = 0,
+                }
             }
         }
         KeyCode::End => {
             app.hitboxes.invalidate();
-            match app.active_tab {
-                SourceTab::Local if !app.local_rows.is_empty() => {
-                    app.selected_idx = app.local_rows.len() - 1;
+            if app.view_mode == PlayerView::SideQueue {
+                let len = app.queue.len();
+                if len > 0 {
+                    app.queue_selected = len - 1;
                 }
-                SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
-                SourceTab::Radio if !app.radio_stations.is_empty() => {
-                    app.radio_selected = app.radio_stations.len() - 1;
+            } else {
+                match app.active_tab {
+                    SourceTab::Local if !app.local_rows.is_empty() => {
+                        app.selected_idx = app.local_rows.len() - 1;
+                    }
+                    SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
+                    SourceTab::Radio if !app.radio_stations.is_empty() => {
+                        app.radio_selected = app.radio_stations.len() - 1;
+                    }
+                    SourceTab::Queue => {
+                        let len = app.queue_filtered_indices().len();
+                        if len > 0 {
+                            app.queue_selected = len - 1;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         KeyCode::Right => {
@@ -284,10 +337,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('g') | KeyCode::Char('G') => app.cycle_glyph_palette(),
         KeyCode::Char('h' | 'H') => app.toggle_zen_hands(),
         KeyCode::Char('e') | KeyCode::Char('E') => app.cycle_visualizer_mode(),
-        KeyCode::Char('m' | 'M')
-            if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split =>
-        {
-            app.ytm_start_mix()
+        KeyCode::Char('x' | 'X') => app.open_eq(),
+        KeyCode::Char('l') => app.toggle_like_current_ytm(),
+        KeyCode::Char('L') => app.add_current_ytm_to_playlist(),
+        KeyCode::Char('t' | 'T') => app.cycle_sleep_timer(),
+        KeyCode::Char('m' | 'M') => {
+            if app.showing_ytm() {
+                app.ytm_start_mix();
+            } else {
+                app.toggle_mute();
+            }
         }
         KeyCode::Char('d') | KeyCode::Char('D') => app.download_selected_yt(),
         KeyCode::Char('i') | KeyCode::Char('I') => {
@@ -295,12 +354,21 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 app.install_yt_dlp();
             }
         }
+        KeyCode::Char('a') => app.enqueue_selected(false),
+        KeyCode::Char('A') => app.enqueue_selected(true),
+        KeyCode::Char('c' | 'C') if app.is_queue_active() => {
+            app.clear_upcoming_queue();
+        }
+        KeyCode::Char('w' | 'W') if app.is_queue_active() => {
+            app.queue_extend_now();
+        }
         KeyCode::Char('b') | KeyCode::Char('B') => app.toggle_favorite_radio(),
         KeyCode::Char('s') => app.cycle_sort(false),
         KeyCode::Char('S') => app.cycle_sort(true),
         KeyCode::Char('1') => app.switch_tab(SourceTab::Local),
         KeyCode::Char('2') => app.switch_tab(SourceTab::YouTube),
         KeyCode::Char('3') => app.switch_tab(SourceTab::Radio),
+        KeyCode::Char('4') => app.switch_tab(SourceTab::Queue),
         _ => {}
     }
 }
@@ -325,6 +393,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             app.hitboxes.invalidate();
             return;
         }
+        if app.show_eq {
+            if let Some(target) = target
+                && let HitAction::EqBand(band) = target.action
+            {
+                app.eq_band = band;
+                app.adjust_eq_band(band, -scroll as i8);
+            }
+            return;
+        }
         if let Some(target) = target
             && matches!(
                 target.action,
@@ -339,18 +416,49 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         return;
     }
 
+    if mouse.kind == MouseEventKind::Up(MouseButton::Left) {
+        if modal && app.show_eq {
+            app.commit_eq();
+        } else if !modal {
+            app.commit_volume();
+        }
+        return;
+    }
+
     if !modal && mouse.kind == MouseEventKind::Down(MouseButton::Left) {
         app.search_focused = false;
     }
     let Some(target) = target else { return };
     if scroll != 0 {
         match target.action {
-            HitAction::Volume => app.adjust_volume(-0.05 * scroll as f32),
+            HitAction::Volume | HitAction::Mute => app.adjust_volume(-0.05 * scroll as f32),
             HitAction::TrackList => app.move_active_list(scroll * 3),
+            HitAction::QueueList => app.move_queue_selection(scroll * 3),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
             _ => {}
         }
         app.hitboxes.invalidate();
+    } else if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+        match target.action {
+            HitAction::Volume => {
+                let fraction = f32::from(point.x - target.rect.x)
+                    / f32::from(target.rect.width.saturating_sub(1).max(1));
+                app.set_volume_live(fraction, false);
+            }
+            HitAction::Progress => {
+                if let Some(duration) = app.snapshot.duration_ms {
+                    let relative =
+                        f64::from(point.x - target.rect.x) / f64::from(target.rect.width);
+                    app.seek_to_ms((duration as f64 * relative) as u64);
+                }
+            }
+            HitAction::EqBand(band) => {
+                app.eq_band = band;
+                let gain = crate::ui::eq_panel::row_to_gain(point.y, target.rect);
+                app.set_eq_band_live(band, gain, false);
+            }
+            _ => {}
+        }
     } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
         match target.action {
             HitAction::Settings(action) => settings::activate(app, action),
@@ -361,6 +469,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::Forward10 => app.seek_relative_ms(10_000),
             HitAction::Shuffle => app.toggle_shuffle(),
             HitAction::Repeat => app.cycle_repeat(),
+            HitAction::Mute => app.toggle_mute(),
             HitAction::CoverMode => app.cycle_cover_mode(),
             HitAction::GlyphMode => app.cycle_glyph_palette(),
             HitAction::ToggleZenHands => app.toggle_zen_hands(),
@@ -404,12 +513,26 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             HitAction::Sort => app.cycle_sort(false),
             HitAction::TrackList => app.click_active_list_row(usize::from(point.y - target.rect.y)),
-            HitAction::Volume if app.showing_ytm() => {
+            HitAction::QueueList => app.click_queue_row(usize::from(point.y - target.rect.y)),
+            HitAction::Volume => {
                 let fraction = f32::from(point.x - target.rect.x)
                     / f32::from(target.rect.width.saturating_sub(1).max(1));
-                app.adjust_volume(fraction - app.config.volume);
+                app.set_volume(fraction);
             }
-            HitAction::Volume | HitAction::SettingsViewport => {}
+            HitAction::OpenEq => app.open_eq(),
+            HitAction::EqClose => app.close_eq(),
+            HitAction::EqToggle => app.toggle_eq_enabled(),
+            HitAction::EqReset => app.reset_eq_all(),
+            HitAction::EqNormalize => app.toggle_normalize_volume(),
+            HitAction::EqPreset(preset) => app.apply_eq_preset(preset),
+            HitAction::EqBand(band) => {
+                app.eq_band = band;
+                let gain = crate::ui::eq_panel::row_to_gain(point.y, target.rect);
+                app.set_eq_band_live(band, gain, true);
+            }
+            HitAction::LikeCurrent => app.toggle_like_current_ytm(),
+            HitAction::SleepTimer => app.cycle_sleep_timer(),
+            HitAction::SettingsViewport => {}
         }
     }
 }
@@ -475,6 +598,7 @@ mod tests {
         let moves = [
             (KeyCode::Tab, PlayerView::CoverLyrics),
             (KeyCode::Char('f'), PlayerView::SideLyrics),
+            (KeyCode::Char('f'), PlayerView::SideQueue),
             (KeyCode::Char('А'), PlayerView::CoverOnly),
             (KeyCode::Char('F'), PlayerView::Split),
         ];
@@ -511,11 +635,12 @@ mod tests {
             PlayerView::Split,
             PlayerView::CoverLyrics,
             PlayerView::SideLyrics,
+            PlayerView::SideQueue,
             PlayerView::CoverOnly,
         ] {
             app.view_mode = view;
             let config = app.config.clone();
-            for unused in ['l', 'L', 'д', 'Д'] {
+            for unused in ['u', 'U', 'г', 'Г'] {
                 press(&mut app, KeyCode::Char(unused));
                 assert_eq!(app.view_mode, view);
                 assert_eq!(app.config, config);
@@ -530,6 +655,7 @@ mod tests {
         for view in [
             PlayerView::CoverLyrics,
             PlayerView::SideLyrics,
+            PlayerView::SideQueue,
             PlayerView::CoverOnly,
         ] {
             app.view_mode = view;
@@ -883,5 +1009,314 @@ mod local_tests {
         }
         assert_eq!(fs::read(imported).unwrap(), original);
         assert!(!json.exists());
+    }
+
+    #[test]
+    fn queue_tab_renders_and_manages_enqueue_reorder_remove_and_clear() {
+        use crate::core::ytm::model::{YtmPage, YtmShelf, YtmShelfStatus, track};
+
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+
+        app.switch_tab(SourceTab::YouTube);
+        app.ytm.current.status = YtmShelfStatus::Ready;
+        app.ytm.current.cards = vec![0];
+        app.ytm.current.page = YtmPage {
+            shelves: vec![YtmShelf {
+                title: "Tracks".into(),
+                continuation: None,
+                items: vec![
+                    track("SampleID001", "First".into(), "Artist".into(), None, None, None),
+                    track("SampleID002", "Second".into(), "Artist".into(), None, None, None),
+                    track("SampleID003", "Third".into(), "Artist".into(), None, None, None),
+                ],
+            }],
+            ..YtmPage::default()
+        };
+        app.ytm_focus_card(0, 0);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue.current_index(), Some(0));
+
+        app.ytm_focus_card(0, 1);
+        press(&mut app, KeyCode::Char('a'));
+        app.ytm_focus_card(0, 2);
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+        );
+        assert_eq!(
+            app.queue
+                .entries()
+                .iter()
+                .map(|e| app.queue_entry_display(e).0)
+                .collect::<Vec<_>>(),
+            ["Artist — First", "Artist — Third", "Artist — Second"]
+        );
+
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.active_tab, SourceTab::Queue);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("4 очередь"));
+        assert!(screen.contains("Artist — Third"));
+        assert!(screen.contains("Artist — Second"));
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.queue_selected, 1);
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
+        );
+        assert_eq!(app.queue_selected, 2);
+        assert_eq!(
+            app.queue
+                .entries()
+                .iter()
+                .map(|e| app.queue_entry_display(e).0)
+                .collect::<Vec<_>>(),
+            ["Artist — First", "Artist — Second", "Artist — Third"]
+        );
+
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.queue.len(), 2);
+
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.queue.len(), 1);
+    }
+
+    #[test]
+    fn side_queue_view_renders_and_supports_keyboard_and_mouse_queue_control() {
+        use crate::core::queue::QueueSource;
+        use crate::core::ytm::model::{YtmItem, track};
+
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let entries = [1..=3]
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                let YtmItem::Track { item, .. } = track(
+                    &format!("SideID{i:05}"),
+                    format!("Track {i}"),
+                    "Artist".into(),
+                    None,
+                    None,
+                    None,
+                ) else {
+                    unreachable!()
+                };
+                (crate::core::queue::ytm_track_id(&item.id), QueueSource::Ytm(item))
+            })
+            .collect();
+        app.start_queue(entries, 0, true, None, false);
+
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.view_mode, PlayerView::SideQueue);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Очередь · 3"));
+        assert!(screen.contains("Artist — Track 2"));
+
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.queue_selected, 1);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.queue.len(), 2);
+
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let list_rect = app.hitboxes.target(&HitAction::QueueList).unwrap().rect;
+        handle_event(
+            &mut app,
+            Event::Mouse(MouseEvent {
+                column: list_rect.x + 1,
+                row: list_rect.y + 1,
+                kind: MouseEventKind::Down(MouseButton::Left),
+                modifiers: KeyModifiers::NONE,
+            }),
+        );
+        assert_eq!(app.queue.current_index(), Some(1));
+    }
+
+    #[test]
+    fn volume_slider_click_drag_and_mute_work_in_split_and_zen() {
+        let (mut app, audio, _) = App::for_test(AppConfig::default());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        for view in [PlayerView::Split, PlayerView::CoverLyrics] {
+            app.view_mode = view;
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let vol_rect = app.hitboxes.target(&HitAction::Volume).unwrap().rect;
+            handle_event(
+                &mut app,
+                Event::Mouse(MouseEvent {
+                    column: vol_rect.right() - 1,
+                    row: vol_rect.y,
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            assert!((app.config.volume - 1.0).abs() < 0.01, "{view:?}");
+            assert!(matches!(audio.try_recv().unwrap(), AudioCommand::SetVolume(v) if (v - 1.0).abs() < 0.01));
+
+            handle_event(
+                &mut app,
+                Event::Mouse(MouseEvent {
+                    column: vol_rect.x,
+                    row: vol_rect.y,
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            assert!((app.config.volume - 0.0).abs() < 0.01, "{view:?}");
+            assert!(matches!(audio.try_recv().unwrap(), AudioCommand::SetVolume(v) if v == 0.0));
+
+            handle_event(
+                &mut app,
+                Event::Mouse(MouseEvent {
+                    column: vol_rect.right() - 1,
+                    row: vol_rect.y,
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    modifiers: KeyModifiers::NONE,
+                }),
+            );
+            let _ = audio.try_recv();
+
+            click(&mut app, HitAction::Mute, 0);
+            assert_eq!(app.config.volume, 0.0);
+            let _ = audio.try_recv();
+            press(&mut app, KeyCode::Char('m'));
+            assert!((app.config.volume - 1.0).abs() < 0.01);
+            let _ = audio.try_recv();
+        }
+    }
+
+    #[test]
+    fn sleep_timer_hotkeys_badge_and_end_of_track_stop_work() {
+        let fixture = TestLibrary::new();
+        let t1 = fixture.track("01.mp3");
+        let t2 = fixture.track("02.mp3");
+        let (mut app, audio, events) = App::for_test(AppConfig::default());
+        app.tracks_by_id.insert(t1.id, t1.clone());
+        app.tracks_by_id.insert(t2.id, t2.clone());
+        app.start_queue(
+            vec![
+                (t1.id, crate::core::queue::QueueSource::Local),
+                (t2.id, crate::core::queue::QueueSource::Local),
+            ],
+            0,
+            false,
+            None,
+            false,
+        );
+        let AudioCommand::Open { request_id, .. } = audio.try_recv().unwrap() else {
+            panic!("expected Open");
+        };
+
+        // Cycle through Off -> 15m -> 30m -> 45m -> 60m -> EndOfTrack -> Off
+        assert_eq!(app.sleep_timer, crate::app::SleepTimer::Off);
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('е')); // 't' on Russian layout
+        }
+        assert_eq!(app.sleep_timer, crate::app::SleepTimer::EndOfTrack);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        assert!(app.hitboxes.target(&HitAction::SleepTimer).is_some());
+
+        // Track ends while SleepTimer::EndOfTrack -> pauses/stops without advancing to t2
+        events
+            .send(AudioEvent::Ended {
+                track_id: t1.id,
+                request_id,
+            })
+            .unwrap();
+        app.tick(0.1);
+        assert_eq!(app.sleep_timer, crate::app::SleepTimer::Off);
+        assert_eq!(app.queue.current_index(), Some(0));
+
+        // Expired Until timer pauses playback on tick
+        app.audio.set_test_state(crate::core::types::TransportState::Playing);
+        app.sleep_timer = crate::app::SleepTimer::Until(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        app.tick(0.1);
+        assert_eq!(app.sleep_timer, crate::app::SleepTimer::Off);
+        let mut paused = false;
+        while let Ok(cmd) = audio.try_recv() {
+            if matches!(cmd, AudioCommand::SetPaused(true)) {
+                paused = true;
+            }
+        }
+        assert!(paused);
+    }
+
+    #[test]
+    fn in_player_ytm_like_button_normalize_and_crossfade_controls_work() {
+        let (mut app, audio, _) = App::for_test(AppConfig::default());
+        let item = crate::core::types::YtTrackItem {
+            id: "LikeID00001".into(),
+            title: "Песня".into(),
+            artist: "Артист".into(),
+            webpage_url: "https://music.youtube.com/watch?v=LikeID00001".into(),
+            duration_ms: Some(120_000),
+            thumbnail: None,
+        };
+        let tid = crate::core::queue::ytm_track_id(&item.id);
+        app.start_queue(
+            vec![(tid, crate::core::queue::QueueSource::Ytm(item))],
+            0,
+            false,
+            None,
+            false,
+        );
+        app.ytm_liked_ids.insert("LikeID00001".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let like_rect = app.hitboxes.target(&HitAction::LikeCurrent).unwrap().rect;
+        let line: String = (like_rect.left()..like_rect.right())
+            .map(|x| terminal.backend().buffer()[(x, like_rect.y)].symbol())
+            .collect();
+        assert!(line.contains('♥'), "expected ♥ in {line:?}");
+
+        // Press 'l' without writable session shows helpful prompt without crashing
+        press(&mut app, KeyCode::Char('l'));
+        assert!(app.status_msg.is_some());
+
+        // Normalize toggle in EQ modal & Crossfade cycle
+        app.open_eq();
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.config.normalize_volume);
+        assert!(matches!(audio.try_recv().unwrap(), AudioCommand::SetNormalize(true)));
+        app.close_eq();
+
+        app.cycle_crossfade(1);
+        assert_eq!(app.config.crossfade_secs, 2);
+        assert!(matches!(
+            audio.try_recv().unwrap(),
+            AudioCommand::SetCrossfadeSecs(2)
+        ));
     }
 }

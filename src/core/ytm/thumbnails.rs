@@ -12,7 +12,7 @@ const CACHE_BUDGET: usize = 32 * 1024 * 1024;
 const MAX_PENDING: usize = 64;
 const WORKERS: usize = 2;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
-const RETRY_DELAY: Duration = Duration::from_secs(30);
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 pub struct Thumbnail {
     pub id: u64,
@@ -124,10 +124,12 @@ impl ThumbnailLoader {
             return Vec::new();
         }
         let (wake, shared) = self.worker.get_or_insert_with(|| {
-            let agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(3)))
-                .build()
-                .new_agent();
+            let agent = crate::core::ytm::innertube::build_agent(
+                ureq::Agent::config_builder()
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .timeout_global(Some(Duration::from_secs(8)))
+                    .build(),
+            );
             spawn(move |key| download(&agent, &key.url).and_then(|bytes| decode(&bytes, key.side)))
         });
         let mut state = shared.lock().unwrap();
@@ -185,15 +187,33 @@ fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
     if url.len() > 8192 || url::Url::parse(url).ok()?.scheme() != "https" {
         return None;
     }
-    let mut response = agent.get(url).call().ok()?;
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut req = agent.get(url);
+        if attempt > 0 {
+            req = req.header("Connection", "close");
+        }
+        let mut response = match req.call() {
+            Ok(resp) => resp,
+            Err(err) if crate::core::ytm::innertube::is_retryable_error(&err) && attempt == 0 => {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let mut bytes = Vec::new();
+        if response
+            .body_mut()
+            .as_reader()
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        {
+            return (bytes.len() as u64 <= MAX_BYTES).then_some(bytes);
+        }
+    }
+    None
 }
 
 fn decode(bytes: &[u8], side: u16) -> Option<Thumbnail> {

@@ -206,6 +206,12 @@ pub enum AudioCommand {
         request_id: RequestId,
     },
     SetVolume(f32), // 0.0..=1.0
+    SetEq {
+        enabled: bool,
+        gains_db: [i8; 5],
+    },
+    SetNormalize(bool),
+    SetCrossfadeSecs(u8),
     SetDevice {
         request_id: RequestId,
         device_name: Option<String>,
@@ -381,12 +387,13 @@ impl RepeatMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SourceTab {
     #[default]
     Local,
     YouTube,
     Radio,
+    Queue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -482,6 +489,7 @@ pub enum PlayerView {
     Split,
     CoverLyrics,
     SideLyrics,
+    SideQueue,
     CoverOnly,
 }
 
@@ -494,7 +502,8 @@ impl PlayerView {
         match self {
             Self::Split => Self::CoverLyrics,
             Self::CoverLyrics => Self::SideLyrics,
-            Self::SideLyrics => Self::CoverOnly,
+            Self::SideLyrics => Self::SideQueue,
+            Self::SideQueue => Self::CoverOnly,
             Self::CoverOnly => Self::Split,
         }
     }
@@ -504,6 +513,7 @@ impl PlayerView {
             Self::Split => "Плеер и список",
             Self::CoverLyrics => "Обложка + караоке",
             Self::SideLyrics => "Обложка | текст",
+            Self::SideQueue => "Обложка | очередь",
             Self::CoverOnly => "Чистая обложка",
         }
     }
@@ -513,6 +523,7 @@ impl PlayerView {
             Self::Split => None,
             Self::CoverLyrics => Some(ZenLayout::CoverLyrics),
             Self::SideLyrics => Some(ZenLayout::SideLyrics),
+            Self::SideQueue => Some(ZenLayout::SideQueue),
             Self::CoverOnly => Some(ZenLayout::CoverOnly),
         }
     }
@@ -523,6 +534,7 @@ pub enum ZenLayout {
     #[default]
     CoverLyrics,
     SideLyrics,
+    SideQueue,
     CoverOnly,
     Towers, // Legacy config value, normalized when AppConfig is deserialized.
 }

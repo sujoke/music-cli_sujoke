@@ -7,6 +7,8 @@ use crate::core::ytm::thumbnails::ThumbnailLoader;
 use crate::core::ytm::worker::{CatalogRequest, CatalogResponse, PageKey};
 use crate::ui::text_input::TextField;
 
+const MIX_PREFETCH_THRESHOLD: usize = 18;
+
 #[derive(Clone, Debug)]
 pub struct BrowserPage {
     pub target: BrowseTarget,
@@ -102,6 +104,8 @@ pub struct YtmState {
     pending_mix: Option<PageKey>,
     starting_wave: bool,
     mix_tokens: std::collections::HashSet<String>,
+    mix_seeds: std::collections::HashSet<String>,
+    mix_retry_after: Option<std::time::Instant>,
     mix_waiting_at_eof: bool,
     home_requested: bool,
 }
@@ -127,6 +131,8 @@ impl Default for YtmState {
             pending_mix: None,
             starting_wave: false,
             mix_tokens: Default::default(),
+            mix_seeds: Default::default(),
+            mix_retry_after: None,
             mix_waiting_at_eof: false,
             home_requested: false,
         }
@@ -163,10 +169,16 @@ impl YtmState {
         !self.history.is_empty()
     }
 
+    pub fn is_extending_mix(&self) -> bool {
+        self.pending_mix.is_some()
+    }
+
     pub fn reset_mix(&mut self) {
         self.pending_mix = None;
         self.starting_wave = false;
         self.mix_tokens.clear();
+        self.mix_seeds.clear();
+        self.mix_retry_after = None;
         self.mix_waiting_at_eof = false;
     }
 }
@@ -177,7 +189,8 @@ impl App {
     }
 
     pub(super) fn start_ytm_browser(&mut self) {
-        if !self.ytm.home_requested {
+        if !self.ytm.home_requested || matches!(self.ytm.current.status, YtmShelfStatus::Failed(_))
+        {
             self.ytm.home_requested = true;
             self.request_ytm_page();
         }
@@ -248,6 +261,7 @@ impl App {
 
     pub(super) fn reset_ytm_for_account(&mut self, was_signed_in: bool) {
         self.ytm.session_generation = self.ytm.session_generation.wrapping_add(1);
+        crate::core::stream::youtube::clear_resolved_cache();
         self.ytm.page_key += 1;
         self.ytm.history.clear();
         self.ytm.current = BrowserPage::new(BrowseTarget::Home, BrowseTarget::Home, None);
@@ -402,6 +416,14 @@ impl App {
     }
 
     pub fn ytm_activate(&mut self) {
+        if matches!(
+            self.ytm.current.status,
+            YtmShelfStatus::Failed(_) | YtmShelfStatus::ChangedSchema
+        ) && self.ytm.pending_page.is_none()
+        {
+            self.request_ytm_page();
+            return;
+        }
         if self.ytm.current.wave_focused {
             self.ytm_play_wave();
             return;
@@ -412,7 +434,9 @@ impl App {
                 self.ytm.current.section.clone(),
                 self.ytm.current.mood.clone(),
             ),
-            Some(YtmItem::Track { .. }) => {
+            Some(YtmItem::Track {
+                video_id, radio, ..
+            }) => {
                 self.ytm.playback_error = None;
                 let current = &self.ytm.current;
                 let shelf = &current.page.shelves[current.shelf];
@@ -430,7 +454,27 @@ impl App {
                     })
                     .flatten();
                 let mix = matches!(current.target, BrowseTarget::Watch { .. });
-                self.start_queue(entries, start, false, continuation, mix);
+                let auto_radio = entries.len() == 1 && !mix;
+                self.start_queue(entries, start, false, continuation, mix || auto_radio);
+                if auto_radio {
+                    self.ytm.mix_seeds.insert(video_id.clone());
+                    let key = self.ytm_key(wave_target(video_id, radio), self.queue.revision);
+                    if self
+                        .catalog_tx
+                        .try_send(CatalogRequest {
+                            session: self.ytm.account.session.clone(),
+                            key: key.clone(),
+                            continuation: None,
+                        })
+                        .is_ok()
+                    {
+                        self.ytm.pending_mix = Some(key);
+                    }
+                    self.queue.auto_extend = true;
+                } else {
+                    self.queue.auto_extend = true;
+                    self.prefetch_mix();
+                }
             }
             None => {}
         }
@@ -509,6 +553,7 @@ impl App {
             return;
         };
         self.ytm.playback_error = None;
+        let seed_id = item.id.clone();
         self.start_queue(
             vec![(ytm_track_id(&item.id), QueueSource::Ytm(item))],
             0,
@@ -516,6 +561,7 @@ impl App {
             None,
             true,
         );
+        self.ytm.mix_seeds.insert(seed_id);
         let key = self.ytm_key(target, self.queue.revision);
         if self
             .catalog_tx
@@ -530,6 +576,7 @@ impl App {
         } else {
             self.set_status("Не удалось загрузить продолжение «Моей волны»");
         }
+        self.queue.auto_extend = true;
     }
 
     fn ytm_load_more(&mut self, shelf: usize) {
@@ -555,32 +602,126 @@ impl App {
     }
 
     pub(super) fn prefetch_mix(&mut self) {
-        if self.queue.remaining() > 2 || self.ytm.pending_mix.is_some() {
+        if self.queue.remaining() > MIX_PREFETCH_THRESHOLD || self.ytm.pending_mix.is_some() {
             return;
         }
-        let Some(continuation) = self.queue.continuation.take() else {
+        self.dispatch_mix_extension(false);
+    }
+
+    pub fn queue_extend_now(&mut self) {
+        if self.ytm.pending_mix.is_some() {
+            self.set_status("Подгрузка волны уже идёт…");
+            return;
+        }
+        let has_ytm = self
+            .queue
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.source, QueueSource::Ytm(_)));
+        if !has_ytm {
+            self.set_status("Волна доступна для треков YouTube Music");
+            return;
+        }
+        self.queue.auto_extend = true;
+        self.ytm.mix_retry_after = None;
+        self.dispatch_mix_extension(true);
+        if self.ytm.pending_mix.is_some() {
+            self.set_status("Подгружаю треки в очередь…");
+        }
+    }
+
+    fn dispatch_mix_extension(&mut self, force: bool) {
+        if self.ytm.pending_mix.is_some() {
+            return;
+        }
+        if !force
+            && self
+                .ytm
+                .mix_retry_after
+                .is_some_and(|retry_at| std::time::Instant::now() < retry_at)
+        {
+            return;
+        }
+        if let Some(continuation) = self.queue.continuation.take() {
+            if self.ytm.mix_tokens.insert(continuation.token.0.clone()) {
+                let key = self.ytm_key(continuation.target, self.queue.revision);
+                let request = CatalogRequest {
+                    session: self.ytm.account.session.clone(),
+                    key: key.clone(),
+                    continuation: Some(continuation.token),
+                };
+                match self.catalog_tx.try_send(request) {
+                    Ok(()) => self.ytm.pending_mix = Some(key),
+                    Err(crossbeam_channel::TrySendError::Full(request)) => {
+                        if let Some(token) = request.continuation {
+                            self.ytm.mix_tokens.remove(&token.0);
+                            self.queue.continuation = Some(RadioContinuation {
+                                target: key.target,
+                                token,
+                            });
+                        }
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        self.set_status("Не удалось загрузить продолжение «Моей волны»")
+                    }
+                }
+                return;
+            }
+        }
+
+        if !self.queue.auto_extend
+            || (!force && self.config.repeat == crate::core::types::RepeatMode::One)
+        {
+            return;
+        }
+
+        let mut seed_id = self
+            .queue
+            .entries()
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.source {
+                QueueSource::Ytm(item) if !self.ytm.mix_seeds.contains(&item.id) => {
+                    Some(item.id.clone())
+                }
+                _ => None,
+            });
+        if seed_id.is_none() && force {
+            self.ytm.mix_seeds.clear();
+            seed_id = self
+                .queue
+                .current()
+                .and_then(|entry| match &entry.source {
+                    QueueSource::Ytm(item) => Some(item.id.clone()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.queue
+                        .entries()
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match &entry.source {
+                            QueueSource::Ytm(item) => Some(item.id.clone()),
+                            _ => None,
+                        })
+                });
+        }
+        let Some(seed_id) = seed_id else {
             return;
         };
-        if !self.ytm.mix_tokens.insert(continuation.token.0.clone()) {
-            self.set_status("YouTube Music повторил страницу «Моей волны»");
+        if !self.ytm.mix_seeds.insert(seed_id.clone()) {
             return;
         }
-        let key = self.ytm_key(continuation.target, self.queue.revision);
+        let key = self.ytm_key(wave_target(seed_id.clone(), None), self.queue.revision);
         let request = CatalogRequest {
             session: self.ytm.account.session.clone(),
             key: key.clone(),
-            continuation: Some(continuation.token),
+            continuation: None,
         };
         match self.catalog_tx.try_send(request) {
             Ok(()) => self.ytm.pending_mix = Some(key),
-            Err(crossbeam_channel::TrySendError::Full(request)) => {
-                if let Some(token) = request.continuation {
-                    self.ytm.mix_tokens.remove(&token.0);
-                    self.queue.continuation = Some(RadioContinuation {
-                        target: key.target,
-                        token,
-                    });
-                }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.ytm.mix_seeds.remove(&seed_id);
             }
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
                 self.set_status("Не удалось загрузить продолжение «Моей волны»")
@@ -589,6 +730,9 @@ impl App {
     }
 
     pub(super) fn wait_for_mix(&mut self) {
+        if self.ytm.pending_mix.is_none() {
+            self.prefetch_mix();
+        }
         if self.ytm.pending_mix.is_some() || self.queue.continuation.is_some() {
             self.ytm.mix_waiting_at_eof = true;
         }
@@ -597,6 +741,17 @@ impl App {
     pub(super) fn handle_catalog(&mut self, response: CatalogResponse) {
         if response.key.session_generation != self.ytm.session_generation {
             return;
+        }
+        if response.key.target == BrowseTarget::Likes
+            && let Ok(ref page) = response.result
+        {
+            for shelf in &page.shelves {
+                for item in &shelf.items {
+                    if let YtmItem::Track { video_id, .. } = item {
+                        self.ytm_liked_ids.insert(video_id.clone());
+                    }
+                }
+            }
         }
         if self.ytm.pending_page.as_ref() == Some(&response.key) {
             self.ytm.pending_page = None;
@@ -661,12 +816,18 @@ impl App {
                             self.set_status("Персональная «Моя волна» не вернула треки");
                         } else {
                             self.start_queue(tracks, 0, true, continuation, true);
+                            self.queue.auto_extend = true;
+                            self.prefetch_mix();
                         }
                         return;
                     }
+                    self.ytm.mix_retry_after = None;
                     self.queue.append(tracks);
                     self.queue.continuation = continuation;
-                    if self.queue.remaining() == 0 && self.queue.continuation.is_none() {
+                    if self.queue.remaining() == 0
+                        && self.queue.continuation.is_none()
+                        && self.ytm.pending_mix.is_none()
+                    {
                         self.set_status("Новых треков в продолжении «Моей волны» нет");
                     }
                     if waiting {
@@ -675,11 +836,15 @@ impl App {
                         self.prime_next_track();
                     }
                 }
-                Err(status) => self.set_status(
-                    status
-                        .message()
-                        .unwrap_or("Продолжение «Моей волны» недоступно"),
-                ),
+                Err(status) => {
+                    self.ytm.mix_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+                    self.set_status(
+                        status
+                            .message()
+                            .unwrap_or("Продолжение «Моей волны» недоступно"),
+                    );
+                }
             }
         }
     }
@@ -1072,5 +1237,164 @@ mod tests {
             app.status_msg.as_ref().map(|(text, _)| text.as_str()),
             Some("Stale warning")
         );
+    }
+
+    #[test]
+    fn activating_single_track_ytm_shelf_auto_enqueues_radio_followup() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (requests, catalog) = bounded(8);
+        let (resolver, playback) = bounded(8);
+        app.catalog_tx = requests;
+        app.resolve_tx = resolver;
+
+        let seed = track(
+            "SampleID001",
+            "Seed".into(),
+            "Artist".into(),
+            None,
+            None,
+            None,
+        );
+        let followup = track(
+            "SampleID002",
+            "Followup".into(),
+            "Artist".into(),
+            None,
+            None,
+            None,
+        );
+        app.ytm.current.target = BrowseTarget::Search("Seed".into());
+        app.ytm.current.wave_focused = false;
+        app.ytm.current.result(Ok(YtmPage {
+            shelves: vec![YtmShelf {
+                title: "Tracks".into(),
+                items: vec![seed.clone()],
+                continuation: None,
+            }],
+            ..YtmPage::default()
+        }));
+
+        app.ytm_activate();
+        assert_eq!(playback.try_recv().unwrap().item.id, "SampleID001");
+        let request = catalog.try_recv().unwrap();
+        assert_eq!(request.key.target, wave_target("SampleID001".into(), None));
+        app.handle_catalog(CatalogResponse {
+            key: request.key,
+            result: Ok(YtmPage {
+                shelves: vec![YtmShelf {
+                    title: "Radio".into(),
+                    items: vec![seed, followup],
+                    continuation: Some(Continuation("radio-next".into())),
+                }],
+                ..YtmPage::default()
+            }),
+        });
+        assert_eq!(
+            app.queue.track_ids(),
+            [ytm_track_id("SampleID001"), ytm_track_id("SampleID002")]
+        );
+        assert!(app.queue.is_mix);
+    }
+
+    #[test]
+    fn multi_track_ytm_shelf_auto_extends_past_17_tracks_when_continuation_missing() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (requests, catalog) = bounded(8);
+        let (resolver, _playback) = bounded(8);
+        app.catalog_tx = requests;
+        app.resolve_tx = resolver;
+
+        let shelf_tracks: Vec<_> = (1..=17)
+            .map(|i| {
+                track(
+                    &format!("ShelfID{i:04}"),
+                    format!("Track {i}"),
+                    "Artist".into(),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+
+        app.ytm.current.target = BrowseTarget::Home;
+        app.ytm.current.wave_focused = false;
+        app.ytm.current.result(Ok(YtmPage {
+            shelves: vec![YtmShelf {
+                title: "Подборка".into(),
+                items: shelf_tracks,
+                continuation: None,
+            }],
+            ..YtmPage::default()
+        }));
+
+        app.ytm_activate();
+        assert!(app.queue.auto_extend);
+        let request = catalog.try_recv().unwrap();
+        assert_eq!(request.key.target, wave_target("ShelfID0017".into(), None));
+
+        app.handle_catalog(CatalogResponse {
+            key: request.key,
+            result: Ok(YtmPage {
+                shelves: vec![YtmShelf {
+                    title: "Radio".into(),
+                    items: vec![
+                        track("ExtraID0018", "Extra 18".into(), "Artist".into(), None, None, None),
+                        track("ExtraID0019", "Extra 19".into(), "Artist".into(), None, None, None),
+                    ],
+                    continuation: None,
+                }],
+                ..YtmPage::default()
+            }),
+        });
+        assert_eq!(app.queue.len(), 19);
+
+        app.prefetch_mix();
+        let next_seed = catalog.try_recv().unwrap();
+        assert_eq!(next_seed.key.target, wave_target("ExtraID0019".into(), None));
+    }
+
+    #[test]
+    fn auto_extend_works_even_when_repeat_all_is_enabled() {
+        use crate::core::types::RepeatMode;
+
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (requests, catalog) = bounded(8);
+        let (resolver, _playback) = bounded(8);
+        app.catalog_tx = requests;
+        app.resolve_tx = resolver;
+        app.config.repeat = RepeatMode::All;
+
+        let shelf_tracks: Vec<_> = (1..=13)
+            .map(|i| {
+                track(
+                    &format!("RptAllID{i:03}"),
+                    format!("Track {i}"),
+                    "Artist".into(),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+
+        app.ytm.current.target = BrowseTarget::Home;
+        app.ytm.current.wave_focused = false;
+        app.ytm.current.result(Ok(YtmPage {
+            shelves: vec![YtmShelf {
+                title: "Подборка".into(),
+                items: shelf_tracks,
+                continuation: None,
+            }],
+            ..YtmPage::default()
+        }));
+
+        app.ytm_activate();
+        assert!(app.queue.auto_extend);
+        let request = catalog.try_recv().unwrap();
+        assert_eq!(request.key.target, wave_target("RptAllID013".into(), None));
+
+        app.queue.move_to(12);
+        assert_eq!(app.queue.next(RepeatMode::All, true), None);
     }
 }

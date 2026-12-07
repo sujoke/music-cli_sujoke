@@ -1,12 +1,14 @@
 use super::App;
 use crate::core::queue::{
     QueueEntry, QueueEntryId, QueueSource, QueueTransition, RadioContinuation, ResolveKey,
+    ytm_track_id,
 };
 use crate::core::stream::http_source::EXPIRED_URL;
 use crate::core::stream::youtube::{
     ResolveRequest, ResolveResponse, ResolvedSource, cached_resolved, invalidate_resolved,
 };
 use crate::core::types::*;
+use crate::core::ytm::model::YtmItem;
 use std::time::{Duration, Instant};
 
 const PREFETCH_TTL: Duration = Duration::from_secs(120);
@@ -22,6 +24,7 @@ pub(super) struct Transport {
     active_open: Option<(RequestId, QueueEntryId)>,
     resolving: Option<(ResolveKey, OpenIntent)>,
     prefetch: Option<ResolveKey>,
+    prefetch_second_id: Option<QueueEntryId>,
     prefetched: Option<(ResolveKey, ResolvedSource, Instant)>,
     primed: Option<QueueTransition>,
     retried: bool,
@@ -29,12 +32,22 @@ pub(super) struct Transport {
 }
 
 impl App {
+    pub fn resolving_track_label(&self) -> Option<(String, String)> {
+        self.transport.resolving.as_ref()?;
+        match &self.queue.current()?.source {
+            QueueSource::Ytm(item) => Some((item.artist.clone(), item.title.clone())),
+            _ => None,
+        }
+    }
+
     pub(super) fn discard_ytm_playback(&mut self) {
         if self
             .queue
             .current()
             .is_some_and(|entry| matches!(entry.source, QueueSource::Ytm(_)))
         {
+            self.resolve_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.revoke_prime();
             self.queue.replace(Vec::new(), 0, false);
             self.queue.is_mix = false;
@@ -59,7 +72,7 @@ impl App {
         self.start_queue(entries, start, ordered, None, false);
     }
 
-    pub(super) fn start_queue(
+    pub(crate) fn start_queue(
         &mut self,
         entries: Vec<(TrackId, QueueSource)>,
         start: usize,
@@ -86,6 +99,32 @@ impl App {
         self.open_current(None);
     }
 
+    pub(super) fn restore_queue_paused(
+        &mut self,
+        entries: Vec<(TrackId, QueueSource)>,
+        start: usize,
+        position_ms: u64,
+        is_mix: bool,
+        auto_extend: bool,
+    ) {
+        if start >= entries.len() {
+            return;
+        }
+        self.revoke_prime();
+        self.queue.replace(entries, start, false);
+        self.queue.is_mix = is_mix;
+        self.queue.auto_extend = auto_extend;
+        self.ytm.reset_mix();
+        self.audio.set_queue_revision(self.queue.revision);
+        self.open_current_with_intent(
+            None,
+            OpenIntent {
+                autoplay: false,
+                resume_ms: (position_ms > 0).then_some(position_ms),
+            },
+        );
+    }
+
     fn send_prime(&self, playable: Option<Playable>, transition: Option<QueueTransition>) {
         let _ = self.audio.cmd_tx.send(AudioCommand::PrimeNext {
             playable,
@@ -105,15 +144,23 @@ impl App {
     }
 
     fn open_current(&mut self, prepared: Option<ResolvedSource>) {
+        self.open_current_with_intent(
+            prepared,
+            OpenIntent {
+                autoplay: true,
+                resume_ms: None,
+            },
+        );
+    }
+
+    fn open_current_with_intent(&mut self, prepared: Option<ResolvedSource>, intent: OpenIntent) {
+        self.resolve_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.transport = Transport::default();
         let Some(entry) = self.queue.current().cloned() else {
             return;
         };
         self.pending_stream_meta = None;
-        let intent = OpenIntent {
-            autoplay: true,
-            resume_ms: None,
-        };
         match &entry.source {
             QueueSource::Local => {
                 self.select_track_in_list(entry.track_id);
@@ -132,6 +179,7 @@ impl App {
                 } else {
                     self.resolve_current(&entry, intent);
                 }
+                self.prime_ytm_prefetch(false);
             }
         }
         self.prefetch_mix();
@@ -152,9 +200,8 @@ impl App {
         };
         let force_refresh = self.transport.retried;
         if !force_refresh {
-            if self.ytm.account.session.cookies().is_none()
-                && let Some(resolved) = cached_resolved(&item.id)
-            {
+            if let Some(resolved) = cached_resolved(&item.id) {
+                self.queue.update_ytm_metadata(entry.track_id, &resolved.item);
                 self.transport.resolving = None;
                 self.open_resolved(entry, resolved, intent);
                 return;
@@ -162,6 +209,10 @@ impl App {
             self.set_status(format!("Загрузка потока: {}…", item.title));
         }
         let key = self.resolve_key(entry.id);
+        let cancel_seq = self
+            .resolve_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.transport.active_open = None;
         self.transport.resolving = Some((key, intent));
         if self
@@ -171,6 +222,7 @@ impl App {
                 key,
                 item: item.clone(),
                 force_refresh,
+                cancel_seq,
             })
             .is_err()
         {
@@ -222,6 +274,12 @@ impl App {
             || key.session_generation != self.ytm.session_generation
         {
             return;
+        }
+        if let Ok(ref resolved) = response.result {
+            self.queue.update_ytm_metadata(
+                crate::core::queue::ytm_track_id(&resolved.item.id),
+                &resolved.item,
+            );
         }
         if let Some((_, intent)) = self
             .transport
@@ -348,7 +406,86 @@ impl App {
         );
     }
 
+    fn prime_ytm_prefetch(&mut self, include_second: bool) {
+        let next = self.queue.next(self.config.repeat, true);
+        if next == self.queue.current_index() {
+            return;
+        }
+        if let Some(QueueEntry {
+            id,
+            source: QueueSource::Ytm(item),
+            ..
+        }) = next.and_then(|pos| self.queue.entry(pos)).cloned()
+        {
+            let already_active = self
+                .transport
+                .prefetch
+                .is_some_and(|key| key.entry_id == id)
+                || self
+                    .transport
+                    .prefetched
+                    .as_ref()
+                    .is_some_and(|(key, resolved, time)| {
+                        key.entry_id == id
+                            && time.elapsed() < PREFETCH_TTL
+                            && resolved.url_is_fresh()
+                    });
+            if !already_active {
+                if let Some(resolved) = cached_resolved(&item.id).filter(|r| r.url_is_fresh()) {
+                    let key = self.resolve_key(id);
+                    self.transport.prefetched = Some((key, resolved, Instant::now()));
+                } else {
+                    let key = self.resolve_key(id);
+                    if self
+                        .prefetch_tx
+                        .try_send(ResolveRequest {
+                            session: self.ytm.account.session.clone(),
+                            key,
+                            item,
+                            force_refresh: false,
+                            cancel_seq: 0,
+                        })
+                        .is_ok()
+                    {
+                        self.transport.prefetch = Some(key);
+                    }
+                }
+            }
+        }
+        if include_second
+            && let Some(second_pos) = next.map(|pos| pos + 1)
+            && Some(second_pos) != self.queue.current_index()
+            && let Some(QueueEntry {
+                id: id2,
+                source: QueueSource::Ytm(item2),
+                ..
+            }) = self.queue.entry(second_pos).cloned()
+            && self.transport.prefetch_second_id != Some(id2)
+            && cached_resolved(&item2.id).is_none()
+        {
+            let key2 = self.resolve_key(id2);
+            if self
+                .prefetch_tx
+                .try_send(ResolveRequest {
+                    session: self.ytm.account.session.clone(),
+                    key: key2,
+                    item: item2,
+                    force_refresh: false,
+                    cancel_seq: 0,
+                })
+                .is_ok()
+            {
+                self.transport.prefetch_second_id = Some(id2);
+            }
+        }
+    }
+
     pub(super) fn prime_next_track(&mut self) {
+        if self.sleep_timer == crate::app::SleepTimer::EndOfTrack {
+            self.transport.primed = None;
+            self.send_prime(None, None);
+            return;
+        }
         let next = self.queue.next(self.config.repeat, true);
         let entry = next.and_then(|pos| self.queue.entry(pos)).cloned();
         match entry {
@@ -369,39 +506,37 @@ impl App {
                 self.send_prime(playable, transition);
             }
             Some(QueueEntry {
-                id,
+                track_id,
                 source: QueueSource::Ytm(item),
                 ..
             }) => {
-                if self
-                    .transport
-                    .prefetch
-                    .is_some_and(|key| key.entry_id == id)
-                    || self
-                        .transport
-                        .prefetched
-                        .as_ref()
-                        .is_some_and(|(key, resolved, time)| {
-                            key.entry_id == id
-                                && time.elapsed() < PREFETCH_TTL
-                                && resolved.url_is_fresh()
-                        })
+                if self.config.crossfade_secs > 0
+                    && let Some((cache_url, ext)) =
+                        crate::core::stream::audio_cache::lookup(&item.id)
                 {
-                    return;
+                    if !self.transport.primed.is_some_and(|primed| {
+                        next.and_then(|pos| self.queue.transition(pos, primed.token))
+                            == Some(primed)
+                    }) {
+                        let playable = Playable {
+                            track_id,
+                            source: TrackSource::HttpVod {
+                                url: cache_url,
+                                ext,
+                                headers: Vec::new(),
+                                cover_url: item.thumbnail.clone(),
+                            },
+                            title: item.title,
+                            artist: item.artist,
+                            duration_ms: item.duration_ms,
+                        };
+                        let token = self.alloc_req();
+                        let transition = next.and_then(|pos| self.queue.transition(pos, token));
+                        self.transport.primed = transition;
+                        self.send_prime(Some(playable), transition);
+                    }
                 }
-                let key = self.resolve_key(id);
-                if self
-                    .prefetch_tx
-                    .try_send(ResolveRequest {
-                        session: self.ytm.account.session.clone(),
-                        key,
-                        item,
-                        force_refresh: false,
-                    })
-                    .is_ok()
-                {
-                    self.transport.prefetch = Some(key);
-                }
+                self.prime_ytm_prefetch(true);
             }
             _ => {
                 self.transport.primed = None;
@@ -484,6 +619,11 @@ impl App {
                 .is_some_and(|entry| entry.track_id == track_id)
         {
             self.transport.active_open = None;
+            if self.sleep_timer == crate::app::SleepTimer::EndOfTrack {
+                self.sleep_timer = crate::app::SleepTimer::Off;
+                self.set_status("Таймер сна: пауза в конце трека");
+                return;
+            }
             self.handle_track_ended();
         }
     }
@@ -506,6 +646,11 @@ impl App {
         self.revoke_prime();
         if let Some(pos) = self.queue.next(self.config.repeat, false) {
             self.advance_to(pos);
+        } else if self.queue.is_mix || self.queue.auto_extend || self.queue.continuation.is_some()
+        {
+            self.queue.revision += 1;
+            self.wait_for_mix();
+            self.set_status("Подгружаю следующие треки в очередь…");
         } else {
             self.queue.revision += 1;
             self.reset_queue_requests();
@@ -513,7 +658,8 @@ impl App {
     }
 
     pub fn prev_track(&mut self) {
-        if self.snapshot.position_ms > 3000
+        if self.transport.resolving.is_none()
+            && self.snapshot.position_ms > 3000
             && self.snapshot.seekable
             && matches!(
                 self.snapshot.state,
@@ -534,6 +680,7 @@ impl App {
 
     pub(super) fn reset_queue_requests(&mut self) {
         self.transport.prefetch = None;
+        self.transport.prefetch_second_id = None;
         self.transport.prefetched = None;
         if let Some((_, intent)) = self.transport.resolving.take()
             && let Some(entry) = self.queue.current().cloned()
@@ -593,6 +740,129 @@ impl App {
         self.persist_config();
         self.queue.revision += 1;
         self.reset_queue_requests();
+    }
+
+    pub fn play_queue_index(&mut self, pos: usize) {
+        if pos < self.queue.len() {
+            self.revoke_prime();
+            self.advance_to(pos);
+        }
+    }
+
+    pub fn enqueue_selected(&mut self, play_next: bool) {
+        let picked = match self.active_tab {
+            SourceTab::Local => self
+                .local_rows
+                .get(self.selected_idx)
+                .and_then(|row| row.track)
+                .and_then(|id| self.local_track(id))
+                .map(|track| (track.id, QueueSource::Local, track.title.clone())),
+            SourceTab::YouTube => match self.ytm.selected().cloned() {
+                Some(YtmItem::Track { item, .. }) => {
+                    let title = item.title.clone();
+                    Some((ytm_track_id(&item.id), QueueSource::Ytm(item), title))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((track_id, source, title)) = picked else {
+            return;
+        };
+        if self.queue.current().is_none() {
+            self.start_queue(vec![(track_id, source)], 0, true, None, false);
+            return;
+        }
+        self.revoke_prime();
+        if play_next {
+            self.queue.enqueue_next(track_id, source);
+            self.set_status(format!("Следующим в очереди: {title}"));
+        } else {
+            self.queue.enqueue_last(track_id, source);
+            self.set_status(format!("Добавлено в очередь: {title}"));
+        }
+        self.audio.set_queue_revision(self.queue.revision);
+        self.reset_queue_requests();
+    }
+
+    pub fn remove_selected_queue_item(&mut self) {
+        if !self.is_queue_active() {
+            return;
+        }
+        let unfiltered = self.view_mode == PlayerView::SideQueue;
+        let (real_idx, list_len) = if unfiltered {
+            (self.queue_selected, self.queue.len())
+        } else {
+            let filtered = self.queue_filtered_indices();
+            let Some(&real_idx) = filtered.get(self.queue_selected) else {
+                return;
+            };
+            (real_idx, filtered.len())
+        };
+        if real_idx >= self.queue.len() {
+            return;
+        }
+        if self.queue.current_index() == Some(real_idx) {
+            self.set_status("Нельзя удалить играющий трек");
+            return;
+        }
+        self.revoke_prime();
+        if self.queue.remove_at(real_idx) {
+            self.audio.set_queue_revision(self.queue.revision);
+            self.reset_queue_requests();
+            let remaining = list_len.saturating_sub(1);
+            if remaining == 0 {
+                self.queue_selected = 0;
+            } else {
+                self.queue_selected = self.queue_selected.min(remaining - 1);
+            }
+            self.set_status("Убрано из очереди");
+        }
+    }
+
+    pub fn move_selected_queue_item(&mut self, delta: isize) {
+        if !self.is_queue_active()
+            || (self.view_mode == PlayerView::Split && !self.queue_search.as_str().is_empty())
+        {
+            return;
+        }
+        let len = self.queue.len();
+        if len < 2 || self.queue_selected >= len {
+            return;
+        }
+        let Some(to) = self.queue_selected.checked_add_signed(delta) else {
+            return;
+        };
+        if to >= len {
+            return;
+        }
+        self.revoke_prime();
+        if self.queue.move_entry(self.queue_selected, to) {
+            self.queue_selected = to;
+            self.audio.set_queue_revision(self.queue.revision);
+            self.reset_queue_requests();
+        }
+    }
+
+    pub fn clear_upcoming_queue(&mut self) {
+        if !self.is_queue_active() {
+            return;
+        }
+        self.revoke_prime();
+        let removed = self.queue.clear_upcoming();
+        self.audio.set_queue_revision(self.queue.revision);
+        self.reset_queue_requests();
+        let max_idx = if self.view_mode == PlayerView::SideQueue {
+            self.queue.len().saturating_sub(1)
+        } else {
+            self.queue_filtered_indices().len().saturating_sub(1)
+        };
+        self.queue_selected = self.queue_selected.min(max_idx);
+        if removed == 0 {
+            self.set_status("В очереди нет следующих треков");
+        } else {
+            self.set_status(format!("Очищено треков в очереди: {removed}"));
+        }
     }
 }
 
@@ -672,6 +942,7 @@ mod tests {
             false,
         );
         let stale_resolve = requested.try_recv().unwrap();
+        let _initial_prefetch = prefetched.try_recv().unwrap();
         app.next_track();
         let current = requested.try_recv().unwrap();
 
@@ -1006,5 +1277,27 @@ mod tests {
     #[test]
     fn signed_410_reresolves_once_and_restores_position() {
         check_signed_url_expiry("410 Gone");
+    }
+
+    #[test]
+    fn immediate_prefetch_starts_on_open_current_before_opened() {
+        let (mut app, audio, _) = App::for_test(AppConfig::default());
+        let (requested, prefetched) = workers(&mut app);
+        app.start_queue(
+            vec![ytm("SampleID001"), ytm("SampleID002"), ytm("SampleID003")],
+            0,
+            true,
+            None,
+            false,
+        );
+        let req1 = requested.try_recv().unwrap();
+        assert_eq!(req1.item.id, "SampleID001");
+        let pf2 = prefetched.try_recv().unwrap();
+        assert_eq!(pf2.item.id, "SampleID002");
+        assert!(audio.try_recv().is_err());
+        app.handle_resolve(resolved(req1, "http://track1.invalid"));
+        let (_, _) = opened(&mut app, &audio);
+        let pf3 = prefetched.try_recv().unwrap();
+        assert_eq!(pf3.item.id, "SampleID003");
     }
 }

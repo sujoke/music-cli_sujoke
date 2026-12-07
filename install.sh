@@ -1,11 +1,11 @@
 #!/usr/bin/env sh
 # music-cli installer for Linux
-# Usage: curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
+# Usage: curl -fsSL https://raw.githubusercontent.com/sujoke/music-cli_sujoke/main/install.sh | sh
 
 set -eu
 
-OWNER="noobsera13-hash"
-REPO="music-cli"
+OWNER="sujoke"
+REPO="music-cli_sujoke"
 BIN_DIR="${HOME}/.local/bin"
 BIN_PATH="${BIN_DIR}/music"
 

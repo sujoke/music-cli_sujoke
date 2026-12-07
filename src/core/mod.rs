@@ -1,9 +1,12 @@
 pub mod art;
 pub mod audio;
+pub mod discord;
 pub mod fft;
 pub mod library;
 pub mod lyrics;
+pub mod media_controls;
 pub mod queue;
+pub mod session_store;
 pub mod stream;
 pub mod types;
 pub mod ytm;
